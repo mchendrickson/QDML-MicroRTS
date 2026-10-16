@@ -1,7 +1,22 @@
 # QDML-MicroRTS
 
-Broad PCGML experiments with [MicroRTS](https://github.com/Farama-Foundation/MicroRTS) through its Python
-binding, [gym-microrts](https://github.com/Farama-Foundation/MicroRTS-Py).
+Procedural content generation via machine learning (PCGML) experiments in
+[MicroRTS](https://github.com/Farama-Foundation/MicroRTS), using its Python binding,
+[gym-microrts](https://github.com/Farama-Foundation/MicroRTS-Py).
+
+## Overview
+
+This project investigates how to generate novel, behaviorally diverse game-playing agents. The
+target is agents that win roughly 50% of their games against a set of baseline agents. Such agents
+are competitive without dominating.
+
+We compare four agent-generation approaches:
+
+- two reinforcement learning (RL) methods
+- two neuroevolution methods
+
+Quality-diversity (QD) algorithms such as MAP-Elites are used to search for a broad set of distinct
+agents across a range of win rates, rather than a single optimal policy.
 
 ## Requirements
 
