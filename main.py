@@ -1,4 +1,7 @@
 """Render a MicroRTS game: a random agent (masked to valid actions) vs. the CoacAI bot."""
+import os
+import sys
+
 import numpy as np
 from gym_microrts import microrts_ai
 from gym_microrts.envs.vec_env import MicroRTSGridModeVecEnv
@@ -42,6 +45,9 @@ def main():
         if done.any():
             print(f"Game over after {step + 1} steps, total reward: {total_reward:.1f}")
             break
+    if sys.platform == "darwin":
+        sys.stdout.flush()
+        os._exit(0)
     envs.close()
 
 
