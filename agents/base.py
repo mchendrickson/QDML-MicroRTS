@@ -27,7 +27,7 @@ class Agent(ABC):
         """Choose this player's action for one game step.
 
         Input:  obs  - int array of shape (16, 16, 27): for every cell, a one-hot encoding of hit points (5),
-                       resources (5), owner (3: none/player 0/player 1), unit type (8: none + 7 types)
+                       resources (5), owner (3: none/this player/opponent), unit type (8: none + 7 types)
                        and current unit action (6).
                 mask - int array of shape (num_cells, 78); 1 = that option is currently legal for this player.
         Output: int32 array of shape (num_cells * 7,), i.e. 7 action components for every cell.

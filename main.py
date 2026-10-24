@@ -7,7 +7,7 @@ import numpy as np  # Array maths for observations, masks, actions and rewards
 from gym_microrts import microrts_ai  # Collection of built-in scripted MicroRTS bots (opponents)
 from gym_microrts.envs.vec_env import MicroRTSBotVecEnv, MicroRTSGridModeVecEnv  # Bot-vs-bot env and agent env
 
-from agents import Agent, RandomAgent  # Base class for our Python agents, and the agents themselves
+from agents import Agent, JavaBotAgent, RandomAgent  # Base class for our Python agents, and the agents themselves
 
 # Weights applied to the 6 raw reward signals, in this order:
 #   [win/loss, resources gathered, workers produced, buildings produced, attacks/damage, combat units produced]
@@ -23,31 +23,31 @@ def is_python_agent(player):
 def make_env(player0, player1, map_path, max_steps):
     """Build the env that matches the kinds of players given."""
     common = dict(max_steps=max_steps, render_theme=2, map_paths=[map_path], reward_weight=REWARD_WEIGHT)
-    if is_python_agent(player0) and is_python_agent(player1):
-        # Self-play: one game takes two env slots, slot 0 = player 0, slot 1 = player 1
+    if is_python_agent(player1):
+        # Self-play: one game takes two env slots, slot 0 = player 0, slot 1 = player 1. If player 0 is a Java bot,
+        # play() wraps it in a JavaBotAgent, since the env can only seat Java bots as player 1
         return MicroRTSGridModeVecEnv(num_selfplay_envs=2, num_bot_envs=0, ai2s=[], **common)
     if is_python_agent(player0):
         # Python agent vs. Java bot: one env slot for the agent, the bot plays player 1 inside Java
         return MicroRTSGridModeVecEnv(num_selfplay_envs=0, num_bot_envs=1, ai2s=[player1], **common)
-    if is_python_agent(player1):
-        # The agent env only supports a Java bot as player 1, so the Python agent has to be player 0
-        raise ValueError("A Python agent playing a Java bot must be player 0; swap the arguments.")
     # Both Java bots: the env runs both sides itself and ignores the actions passed to step()
     return MicroRTSBotVecEnv(ai1s=[player0], ai2s=[player1], **common)
 
 
 def play(player0, player1, map_path="maps/16x16/basesWorkers16x16.xml", max_steps=2000, render=True,
-         step_speed=0.0, verbose=True, on_step=None):
+         step_speed=0.0, verbose=True, recorder=None):
     """Play one game between player0 and player1 and return the winner (0, 1, or None for a draw/timeout).
 
     step_speed: when rendering, the maximum number of steps played per second (0 = as fast as possible).
                 Ignored when render is False.
     verbose:    print the result when the game ends.
-    on_step:    optional function called after every step as on_step(obs, mask, action, reward, infos), where
-                obs/mask/action are what each Python agent saw and chose this step (mask/action are None for
-                bot-vs-bot) and reward/infos are what step() returned. Used to record games, e.g. for diversity.
+    recorder:   optional object with before_step(client) and after_step(client) methods, called around every
+                step with the Java game client, e.g. a diversity.GameRecorder to record the game.
     """
     envs = make_env(player0, player1, map_path, max_steps)  # Create the env for this pair of players
+    if not is_python_agent(player0) and is_python_agent(player1):
+        # Java bot vs. Python agent: the bot plays player 0 through a Python wrapper in the self-play env
+        player0 = JavaBotAgent(player0, envs.render_client, envs.real_utt, player=0)
     # Python agents in this game, paired with their env slot (one slot per Python agent, in player order)
     agents = [p for p in (player0, player1) if is_python_agent(p)]
     # Start a new game. Returns observations of shape (num_envs, 16, 16, 27), one per Python agent's slot
@@ -66,8 +66,9 @@ def play(player0, player1, map_path="maps/16x16/basesWorkers16x16.xml", max_step
             # AI OUTPUT: each agent returns (1792,) for its own slot; stacked to (num_envs, 1792) for step()
             action = np.stack([agent.act(obs[i], mask[i]) for i, agent in enumerate(agents)])
         else:
-            mask, action = None, [[]]  # Bot-vs-bot: the Java bots choose their own actions, so pass nothing
-        prev_obs = obs  # Keep the observation the agents just acted on, for on_step
+            action = [[]]  # Bot-vs-bot: the Java bots choose their own actions, so pass nothing
+        if recorder is not None:
+            recorder.before_step(envs.render_client)  # Let the recorder see the game before this step
         # Advance the game one tick. Any Java bot picks its own moves internally.
         # Returns: obs (num_envs, 16, 16, 27) - next observation for each slot
         #          reward (num_envs,)         - weighted reward for this step, from each slot's point of view
@@ -75,8 +76,8 @@ def play(player0, player1, map_path="maps/16x16/basesWorkers16x16.xml", max_step
         #          infos (list of dicts)      - info["raw_rewards"] holds the 6 unweighted reward signals
         obs, reward, done, infos = envs.step(action)
         total_rewards += reward  # Add this step's reward to each slot's total
-        if on_step is not None:
-            on_step(prev_obs, mask, None if not agents else action, reward, infos)  # Report this step to the caller
+        if recorder is not None:
+            recorder.after_step(envs.render_client)  # Let the recorder see which actions this step started
         if done.any():  # Stop as soon as the game is over
             # Slot 0 is always player 0's point of view: win/loss is +1 if player 0 won, -1 if player 1 won
             win_loss = infos[0]["raw_rewards"][0]
@@ -95,10 +96,40 @@ def play(player0, player1, map_path="maps/16x16/basesWorkers16x16.xml", max_step
     return winner
 
 
+def player_name(player):
+    """Readable name for a player: the Java bot's function name or the Python agent's class name."""
+    return getattr(player, "__name__", type(player).__name__)
+
+
+def evaluate_diversity(player0, player1, metrics=None, num_games=2, verbose=True, **evaluator_kwargs):
+    """Measure both players' diversity by playing num_games unrendered games between them.
+
+    player0, player1: each a Python Agent or a Java bot from microrts_ai.
+    metrics:          list of Metric instances; defaults to [HeavyVsLight()].
+    Extra keyword arguments (map_path, max_steps) are passed on to DiversityEvaluator.
+    Returns np.ndarray of shape (2, num_metrics): row p is player p's scores in [-1, 1], in the order of metrics.
+    """
+    # Imported here because diversity.evaluator imports play() from this file
+    from diversity import DiversityEvaluator, HeavyVsLight
+    if metrics is None:
+        metrics = [HeavyVsLight()]  # Default metrics; one score per metric, in this order
+    evaluator = DiversityEvaluator(metrics, num_games=num_games, **evaluator_kwargs)
+    scores = evaluator.evaluate(player0, player1)  # Play and record the games, then score both players
+    if verbose:
+        for p, player in enumerate((player0, player1)):  # Print each player's metric names next to their scores
+            print(f"Player {p} ({player_name(player)}):")
+            for name, score in zip(evaluator.names, scores[p]):
+                print(f"  {name:>15}: {score:+.3f}")
+    return scores
+
+
 if __name__ == '__main__':  # Only run when executed as a script, not when imported
     # Pick the two players here. Each can be a Python Agent subclass (e.g. RandomAgent(seed=0)) or a Java bot from
     # microrts_ai (e.g. microrts_ai.coacAI, microrts_ai.workerRushAI, microrts_ai.lightRushAI).
-    play(RandomAgent(seed=0), microrts_ai.coacAI, step_speed=50)
+    #play(RandomAgent(seed=0), microrts_ai.coacAI, step_speed=50)
+
+    # Measure both players' diversity from games between them, and print each player's scores
+    evaluate_diversity(RandomAgent(), microrts_ai.POHeavyRush, num_games=5, verbose=True)
     if sys.platform == "darwin":  # On macOS, shutting down the JVM at exit can hang
         sys.stdout.flush()  # Make sure the printed result appears before the hard exit
         os._exit(0)  # Kill the process right away, skipping the JVM shutdown
