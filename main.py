@@ -2,11 +2,13 @@
 import os  # Used for os._exit() to hard-exit on macOS (see end of main)
 import sys  # Used to detect the platform and flush stdout before exiting
 import time  # Used to slow rendered games down to step_speed steps per second
+from functools import partial  # Used to bind a genome file to the utility AI's factory function
 
 import numpy as np  # Array maths for observations, masks, actions and rewards
 from gym_microrts import microrts_ai  # Collection of built-in scripted MicroRTS bots (opponents)
 from gym_microrts.envs.vec_env import MicroRTSBotVecEnv, MicroRTSGridModeVecEnv  # Bot-vs-bot env and agent env
 
+import agents  # Our Python agents, looked up by name in make_player()
 from agents import Agent, JavaBotAgent, RandomAgent  # Base class for our Python agents, and the agents themselves
 
 # Weights applied to the 6 raw reward signals, in this order:
@@ -20,9 +22,13 @@ def is_python_agent(player):
     return isinstance(player, Agent)
 
 
-def make_env(player0, player1, map_path, max_steps):
-    """Build the env that matches the kinds of players given."""
-    common = dict(max_steps=max_steps, render_theme=2, map_paths=[map_path], reward_weight=REWARD_WEIGHT)
+def make_env(player0, player1, map_path, max_steps, autobuild=True):
+    """Build the env that matches the kinds of players given.
+
+    autobuild: rebuild microrts.jar before starting. Turn it off when playing many games in one process.
+    """
+    common = dict(max_steps=max_steps, render_theme=2, map_paths=[map_path], reward_weight=REWARD_WEIGHT,
+                  autobuild=autobuild)
     if is_python_agent(player1):
         # Self-play: one game takes two env slots, slot 0 = player 0, slot 1 = player 1. If player 0 is a Java bot,
         # play() wraps it in a JavaBotAgent, since the env can only seat Java bots as player 1
@@ -35,7 +41,7 @@ def make_env(player0, player1, map_path, max_steps):
 
 
 def play(player0, player1, map_path="maps/16x16/basesWorkers16x16.xml", max_steps=2000, render=True,
-         step_speed=0.0, verbose=True, recorder=None):
+         step_speed=0.0, verbose=True, recorder=None, autobuild=True):
     """Play one game between player0 and player1 and return the winner (0, 1, or None for a draw/timeout).
 
     step_speed: when rendering, the maximum number of steps played per second (0 = as fast as possible).
@@ -43,8 +49,9 @@ def play(player0, player1, map_path="maps/16x16/basesWorkers16x16.xml", max_step
     verbose:    print the result when the game ends.
     recorder:   optional object with before_step(client) and after_step(client) methods, called around every
                 step with the Java game client, e.g. a diversity.GameRecorder to record the game.
+    autobuild:  rebuild microrts.jar before the game (see make_env).
     """
-    envs = make_env(player0, player1, map_path, max_steps)  # Create the env for this pair of players
+    envs = make_env(player0, player1, map_path, max_steps, autobuild)  # Create the env for this pair of players
     if not is_python_agent(player0) and is_python_agent(player1):
         # Java bot vs. Python agent: the bot plays player 0 through a Python wrapper in the self-play env
         player0 = JavaBotAgent(player0, envs.render_client, envs.real_utt, player=0)
@@ -101,6 +108,52 @@ def player_name(player):
     return getattr(player, "__name__", type(player).__name__)
 
 
+def utility_player(genome_path):
+    """The Java UtilityAI bot driven by a genome JSON file written by utilityAI.py, usable like any Java bot."""
+    player = partial(microrts_ai.utilityAI, genome_path=genome_path)  # Factory the envs call with the unit type table
+    player.__name__ = f"utilityAI({os.path.basename(genome_path)})"  # So player_name() can print it
+    return player
+
+
+def make_player(name):
+    """Look up a player by name: a Java bot function in microrts_ai, or a Python Agent class in agents.py."""
+    if hasattr(microrts_ai, name):
+        return getattr(microrts_ai, name)  # Java bot, e.g. "lightRushAI"
+    return getattr(agents, name)()  # Python agent, e.g. "RandomAgent", created with its default arguments
+
+
+def win_rate(player, opponent, num_games=8, map_paths=("maps/8x8/basesWorkers8x8.xml",), max_steps=1000,
+             sides=(0, 1), draw_score=0.0, verbose=False):
+    """Play num_games unrendered games between a generated AI and an opponent; return the AI's win fraction.
+
+    player:      the generated AI: a Python Agent or a Java bot, or a utility-AI genome JSON path (see utility_player).
+    opponent:    a Python Agent, a Java bot from microrts_ai, or the name of either (see make_player).
+    map_paths:   the maps are cycled through, one per game.
+    sides:       which player the generated AI is, cycled one per game. (0, 1) alternates so neither starting position
+                 is favoured; a Java bot can only be player 0 against a Python agent through JavaBotAgent.
+    draw_score:  how much a draw or timeout counts (0 = only wins count).
+    Returns a float in [0, 1]: (wins + draw_score * draws) / num_games.
+    """
+    if isinstance(opponent, str):
+        opponent = make_player(opponent)  # Turn a name into the actual player
+    if isinstance(player, str):
+        player = utility_player(player)  # A genome file: play it with the Java UtilityAI
+    score = 0.0  # Wins plus partial credit for draws
+    for game in range(num_games):
+        side = sides[game % len(sides)]  # Which player the generated AI is in this game
+        players = (player, opponent) if side == 0 else (opponent, player)
+        map_path = map_paths[game % len(map_paths)]  # Cycle through the maps
+        winner = play(*players, map_path=map_path, max_steps=max_steps, render=False, verbose=False, autobuild=False)
+        if winner == side:
+            score += 1.0  # The generated AI won
+        elif winner is None:
+            score += draw_score  # Draw or timeout
+        if verbose:
+            print(f"Game {game + 1}/{num_games} on {map_path}: generated AI is player {side}, "
+                  f"winner: {'draw' if winner is None else f'player {winner}'}")
+    return score / num_games
+
+
 def evaluate_diversity(player0, player1, metrics=None, num_games=2, verbose=True, **evaluator_kwargs):
     """Measure both players' diversity by playing num_games unrendered games between them.
 
@@ -127,6 +180,11 @@ if __name__ == '__main__':  # Only run when executed as a script, not when impor
     # Pick the two players here. Each can be a Python Agent subclass (e.g. RandomAgent(seed=0)) or a Java bot from
     # microrts_ai (e.g. microrts_ai.coacAI, microrts_ai.workerRushAI, microrts_ai.lightRushAI).
     #play(RandomAgent(seed=0), microrts_ai.coacAI, step_speed=50)
+
+    # A utility AI generated by pcgrl.py (--content utilityAI) plays like any Java bot:
+    #play(utility_player("runs/<run>/archive/win_rate_0.55.json"), microrts_ai.lightRushAI,
+    #     map_path="maps/8x8/basesWorkers8x8.xml", step_speed=50)
+    #print(win_rate("runs/<run>/archive/win_rate_0.55.json", "lightRushAI", verbose=True))
 
     # Measure both players' diversity from games between them, and print each player's scores
     evaluate_diversity(RandomAgent(), microrts_ai.POHeavyRush, num_games=5, verbose=True)
