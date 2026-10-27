@@ -73,7 +73,7 @@ class Args:
     """how much a draw counts towards the win rate"""
 
     # Algorithm specific arguments
-    total_timesteps: int = 800000
+    total_timesteps: int = 1000000
     """total timesteps (environment steps) of the experiments"""
     learning_rate: float = 1e-4
     """the learning rate of the optimizer"""

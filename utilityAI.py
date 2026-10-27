@@ -49,11 +49,11 @@ class ContentArgs:
     """wide: the agent picks the cell and the tile; narrow: cells are visited in order and the agent picks the tile"""
     eval_every: int = 20
     """tile edits between win-rate evaluations (each evaluation is a reward)"""
-    episode_steps: int = 100
+    episode_steps: int = 860
     """wide: tile edits per episode"""
     sweeps: int = 1
     """narrow: passes over the grid per episode"""
-    init: Literal["random", "baseline"] = "baseline"
+    init: Literal["random", "baseline"] = "random"
     """genome each episode starts from: the hand-made baseline AI, or random tiles"""
     target: Optional[float] = 0.5
     """fixed target win rate of every episode; a negative value (e.g. -1) samples it per episode from target_range"""

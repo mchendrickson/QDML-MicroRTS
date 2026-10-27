@@ -176,7 +176,7 @@ PCGRL environment (utilityAI content; how the generator edits genomes)
       narrow  cells are visited row by row; each step the generator picks the tile (35 choices)
       An agent.pt only works with the representation it was trained with.
 
-  --episode-steps N         default: 100       (wide only)
+  --episode-steps N         default: 860       (wide only)
       Tile edits per episode. Small values suit --init baseline (small adjustments); with
       --init random use more, e.g. --episode-steps 430 (one edit per cell on average).
 
@@ -191,7 +191,7 @@ PCGRL environment (utilityAI content; how the generator edits genomes)
       knows whether the genome is currently too weak, too strong or on target. --mode generate
       measures win rates at the same points (start, every eval-every edits) so it sees the same.
 
-  --init baseline|random    default: baseline
+  --init baseline|random    default: random
       What each episode's genomes start as: the hand-made baseline AI (economy -> barracks -> mixed
       army), or random tiles. baseline learns much faster: the generator adjusts a working AI
       instead of building one from noise.
@@ -219,7 +219,7 @@ PCGRL environment (utilityAI content; how the generator edits genomes)
 
 PPO (training algorithm; CleanRL defaults)
 ------------------------------------------
-  --total-timesteps N       default: 500000
+  --total-timesteps N       default: 1000000
       Total environment steps (tile edits, counted over all envs). Training ends after
       total-timesteps / (num-envs * num-steps) updates. Time = total-timesteps / SPS.
 
