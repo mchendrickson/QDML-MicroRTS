@@ -1,9 +1,12 @@
 """Render a MicroRTS game between any two players: Python agents (see agents.py) or built-in Java bots."""
 import os  # Used for os._exit() to hard-exit on macOS (see end of main)
 import sys  # Used to detect the platform and flush stdout before exiting
+import subprocess  # Used to compile UtilityAI.java (see compile_utility_ai)
 import time  # Used to slow rendered games down to step_speed steps per second
 from functools import partial  # Used to bind a genome file to the utility AI's factory function
 
+import gym_microrts  # Used to find microrts.jar, which UtilityAI.java is compiled against
+import jpype  # Used to add the compiled UtilityAI to the JVM's classpath
 import numpy as np  # Array maths for observations, masks, actions and rewards
 from gym_microrts import microrts_ai  # Collection of built-in scripted MicroRTS bots (opponents)
 from gym_microrts.envs.vec_env import MicroRTSBotVecEnv, MicroRTSGridModeVecEnv  # Bot-vs-bot env and agent env
@@ -16,10 +19,33 @@ from agents import Agent, JavaBotAgent, RandomAgent  # Base class for our Python
 # The reward a Python agent receives each step is the dot product of the raw rewards with these weights.
 REWARD_WEIGHT = np.array([10.0, 1.0, 1.0, 0.2, 1.0, 4.0])
 
+# The utility AI's source lives in this directory; every other Java bot comes from microrts.jar
+UTILITY_AI_SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "UtilityAI.java")
+JAVA_BUILD_DIR = os.path.join(os.path.dirname(UTILITY_AI_SOURCE), "java_build")  # Where its compiled classes go
+
 
 def is_python_agent(player):
     """Python agents subclass Agent; Java bots are plain functions from microrts_ai."""
     return isinstance(player, Agent)
+
+
+def compile_utility_ai():
+    """Compile UtilityAI.java (this directory) and put it on the JVM's classpath.
+
+    Must run before the first env starts the JVM. It is only recompiled when UtilityAI.java has changed. It comes
+    before microrts.jar on the classpath, so it replaces any copy of ai.utility.UtilityAI inside the jar.
+    """
+    if jpype.isJVMStarted():
+        return  # Too late to change the classpath; the class from the first call is already on it
+    stamp = os.path.join(JAVA_BUILD_DIR, ".stamp")  # Touched after every successful compile
+    if not os.path.exists(stamp) or os.path.getmtime(UTILITY_AI_SOURCE) > os.path.getmtime(stamp):
+        jar = os.path.join(gym_microrts.__path__[0], "microrts", "microrts.jar")
+        print(f"compiling {os.path.basename(UTILITY_AI_SOURCE)}...")
+        # --release 8: class files any Java 8+ JVM can load, since JPype may start an older JVM than this javac
+        subprocess.run(["javac", "--release", "8", "-Xlint:-options", "-nowarn", "-d", JAVA_BUILD_DIR, "-cp", jar,
+                        UTILITY_AI_SOURCE], check=True)
+        open(stamp, "w").close()
+    jpype.addClassPath(JAVA_BUILD_DIR)
 
 
 def make_env(player0, player1, map_path, max_steps, autobuild=True):
@@ -27,6 +53,7 @@ def make_env(player0, player1, map_path, max_steps, autobuild=True):
 
     autobuild: rebuild microrts.jar before starting. Turn it off when playing many games in one process.
     """
+    compile_utility_ai()  # Before the env starts the JVM
     common = dict(max_steps=max_steps, render_theme=2, map_paths=[map_path], reward_weight=REWARD_WEIGHT,
                   autobuild=autobuild)
     if is_python_agent(player1):
@@ -57,7 +84,7 @@ def play(player0, player1, map_path="maps/16x16/basesWorkers16x16.xml", max_step
         player0 = JavaBotAgent(player0, envs.render_client, envs.real_utt, player=0)
     # Python agents in this game, paired with their env slot (one slot per Python agent, in player order)
     agents = [p for p in (player0, player1) if is_python_agent(p)]
-    # Start a new game. Returns observations of shape (num_envs, 16, 16, 27), one per Python agent's slot
+    # Start a new game. Returns observations of shape (num_envs, 16, 16, 29), one per Python agent's slot
     # (dummy values for bot-vs-bot)
     obs = envs.reset()
     total_rewards = np.zeros(envs.num_envs)  # Sum of each slot's weighted rewards over the game
@@ -77,7 +104,7 @@ def play(player0, player1, map_path="maps/16x16/basesWorkers16x16.xml", max_step
         if recorder is not None:
             recorder.before_step(envs.render_client)  # Let the recorder see the game before this step
         # Advance the game one tick. Any Java bot picks its own moves internally.
-        # Returns: obs (num_envs, 16, 16, 27) - next observation for each slot
+        # Returns: obs (num_envs, 16, 16, 29) - next observation for each slot
         #          reward (num_envs,)         - weighted reward for this step, from each slot's point of view
         #          done (num_envs,)           - True when the game ended (win/loss/max_steps)
         #          infos (list of dicts)      - info["raw_rewards"] holds the 6 unweighted reward signals
@@ -109,7 +136,8 @@ def player_name(player):
 
 
 def utility_player(genome_path):
-    """The Java UtilityAI bot driven by a genome JSON file written by utilityAI.py, usable like any Java bot."""
+    """The Java UtilityAI bot (UtilityAI.java) driven by a genome JSON file written by utilityAI.py, usable like any
+    Java bot."""
     player = partial(microrts_ai.utilityAI, genome_path=genome_path)  # Factory the envs call with the unit type table
     player.__name__ = f"utilityAI({os.path.basename(genome_path)})"  # So player_name() can print it
     return player

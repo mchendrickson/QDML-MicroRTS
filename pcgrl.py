@@ -177,17 +177,21 @@ def parse_args():
 
 
 
-# agent files never loaded: java_bot.py imports microrts_java, which is not available
+# agent files not loaded when microrts_java is not available: java_bot.py imports it
 SKIPPED_AGENT_FILES = {"java_bot.py"}
 
 
 def load_agents():
-    """Load the agents package without running agents/__init__.py (which imports java_bot.py): every agents/*.py file
-    except SKIPPED_AGENT_FILES is imported on its own, so e.g. RandomAgent works. JavaBotAgent is replaced by a
-    placeholder; it is only needed to seat a Java bot as player 0 against a Python agent, which playable_sides()
-    avoids."""
+    """Load the agents package. If microrts_java.py is not on the path, agents/__init__.py (which imports java_bot.py)
+    fails, so every agents/*.py file except SKIPPED_AGENT_FILES is imported on its own instead, so e.g. RandomAgent
+    works. JavaBotAgent is then replaced by a placeholder; it is only needed to seat a Java bot as player 0 against a
+    Python agent, which playable_sides() avoids."""
     if "agents" in sys.modules:
         return sys.modules["agents"]
+    try:
+        return importlib.import_module("agents")  # the full package, including the real JavaBotAgent
+    except ImportError:
+        sys.modules.pop("agents", None)  # drop the half-imported package and fall back to loading files one by one
     spec = importlib.util.find_spec("agents")
     if spec is None or not spec.submodule_search_locations:
         raise ImportError("the agents package was not found (it should be in the repo root)")

@@ -5,16 +5,16 @@ from jpype.types import JArray, JInt  # Java int arrays, to receive legal-action
 from diversity.metric import Trajectory  # Container for one player's recorded game
 from microrts_java import encode_unit_action, game_state  # Read the game state and convert Java actions
 
-NUM_PLANES = [5, 5, 3, 8, 6]  # One-hot sizes of the 5 observation features: hp, resources, owner, unit type, unit action
+NUM_PLANES = [5, 5, 3, 8, 6, 2]  # One-hot sizes of the 6 observation features: hp, resources, owner, unit type, unit action, wall
 MASK_SIZE = 78  # Legal-action mask length per cell (6+4+4+4+4+7+49)
 
 
 def encode_obs(raw):
-    """Turn Java's (5, H, W) observation (one integer per feature) into (H, W, 27) one-hot planes, like the env does."""
+    """Turn Java's (6, H, W) observation (one integer per feature) into (H, W, 29) one-hot planes, like the env does."""
     raw = np.asarray(raw).reshape(len(NUM_PLANES), -1)  # (5, H*W)
     raw = raw.clip(0, np.array([NUM_PLANES]).T - 1)  # Cap each feature at its last plane (e.g. hp 4+ -> plane 4)
-    offsets = np.cumsum([0] + NUM_PLANES[:-1])  # First plane index of each feature: [0, 5, 10, 13, 21]
-    planes = np.zeros((raw.shape[1], sum(NUM_PLANES)), dtype=np.uint8)  # (H*W, 27)
+    offsets = np.cumsum([0] + NUM_PLANES[:-1])  # First plane index of each feature: [0, 5, 10, 13, 21, 27]
+    planes = np.zeros((raw.shape[1], sum(NUM_PLANES)), dtype=np.uint8)  # (H*W, 29)
     cells = np.arange(raw.shape[1])  # Cell index for every column of raw
     for f in range(len(NUM_PLANES)):  # Set the one-hot plane for each feature of each cell
         planes[cells, raw[f] + offsets[f]] = 1
@@ -38,7 +38,7 @@ class GameRecorder:
         self.width, self.height = pgs.getWidth(), pgs.getHeight()
         self.start_time = gs.getTime()  # Actions that start this step are stamped with this time
         for p in (0, 1):
-            self.steps[p]["obs"].append(encode_obs(gs.getMatrixObservation(p)).reshape(self.height, self.width, -1))
+            self.steps[p]["obs"].append(encode_obs(gs.getVectorObservation(p)).reshape(self.height, self.width, -1))
             self.steps[p]["mask"].append(self._mask(client, gs, p))
 
     def after_step(self, client):

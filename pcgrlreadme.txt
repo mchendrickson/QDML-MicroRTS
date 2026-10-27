@@ -11,18 +11,18 @@ Files
   pcgrl.py        PPO training, generate/play modes, archive, link to main.py
   utilityAI.py    the utility-AI content: genome layout, MDP (observation, actions, reward)
   main.py         plays games (play) and measures win rates (win_rate)
-  gym_microrts/microrts/src/ai/utility/UtilityAI.java
-                      the Java bot that plays a generated utility-AI genome
+  UtilityAI.java  the Java bot that plays a generated utility-AI genome (main.py compiles it)
 
 
 Before you start
 ----------------
-  1. Run everything from the repo root (~/MicroRTS-Py) inside the poetry environment:
-         poetry run python pcgrl.py ...
+  1. Run everything from the repo root inside the virtual environment:
+         .venv/bin/python pcgrl.py ...
      or activate it once per terminal:
-         source ~/.cache/pypoetry/virtualenvs/gym-microrts-6ymvn5N6-py3.9/bin/activate
-  2. Build the Java side once (and again after editing any .java file):
-         bash build.sh
+         source .venv/bin/activate
+  2. UtilityAI.java in the repo root is compiled automatically (into java_build/) before the first
+     game, and again whenever it has changed. It needs javac on PATH. The compiled class comes before
+     microrts.jar on the classpath, so it replaces any UtilityAI inside the jar.
   3. The agents/ package must be in the repo root. pcgrl.py loads every agents/*.py file except
      agents/java_bot.py (it needs microrts_java, which is not available; see SKIPPED_AGENT_FILES in
      pcgrl.py). Because of that, against a Python opponent such as RandomAgent the generated AI
@@ -32,24 +32,24 @@ Before you start
 Quick start
 -----------
   Train:
-      poetry run python pcgrl.py --opponent RandomAgent
+      .venv/bin/python pcgrl.py --opponent RandomAgent
 
   Recommended longer run:
-      poetry run python pcgrl.py --opponent lightRushAI --total-timesteps 3000000
+      .venv/bin/python pcgrl.py --opponent lightRushAI --total-timesteps 3000000
 
   Watch the training curves:
-      poetry run tensorboard --logdir runs        then open http://localhost:6006
+      .venv/bin/tensorboard --logdir runs        then open http://localhost:6006
 
   Generate new AIs with a trained generator:
-      poetry run python pcgrl.py --mode generate \
+      .venv/bin/python pcgrl.py --mode generate \
           --policy-path runs/<run_name>/agent.pt --targets 0.5
 
   Watch an AI play (opens a game window):
-      poetry run python pcgrl.py --mode play \
+      .venv/bin/python pcgrl.py --mode play \
           --genome runs/<run_name>/archive/win_rate_0.55.json --opponent lightRushAI
 
   Show every flag:
-      poetry run python pcgrl.py --help
+      .venv/bin/python pcgrl.py --help
 
 
 Flag syntax
@@ -253,7 +253,7 @@ PPO (training algorithm; CleanRL defaults)
                                                (must match the agent.pt in generate mode)
   --resume FILE             default: none
       Continue training from an earlier run's agent.pt instead of a fresh generator, e.g.
-          poetry run python pcgrl.py --resume runs/<run_name>/agent.pt --total-timesteps 500000
+          .venv/bin/python pcgrl.py --resume runs/<run_name>/agent.pt --total-timesteps 500000
       The new run gets its own folder; its global_step starts again at 0 and --total-timesteps is
       how many MORE steps to train. Use the same --content, --representation and --hidden-size as
       the earlier run (otherwise the network does not fit). Other flags may differ, e.g. a new
@@ -281,7 +281,7 @@ Generate mode  (--mode generate)
       Where the generated AIs are saved, as target_<target>_<n>.json (with their measured win rate).
 
   Example:
-      poetry run python pcgrl.py --mode generate --policy-path runs/<run>/agent.pt \
+      .venv/bin/python pcgrl.py --mode generate --policy-path runs/<run>/agent.pt \
           --targets 0.5 --n-per-target 3 --opponent randomBiasedAI
 
 
@@ -296,7 +296,7 @@ Play mode  (--mode play)
   Also uses --opponent, --maps (the first map is shown), --max-steps, --num-games, --draw-score.
 
   Example:
-      poetry run python pcgrl.py --mode play --genome baseline --opponent workerRushAI
+      .venv/bin/python pcgrl.py --mode play --genome baseline --opponent workerRushAI
 
 
 Using a generated AI elsewhere

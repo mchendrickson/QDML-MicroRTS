@@ -17,7 +17,7 @@ def count_produced(trajectory, type_plane):
     A unit appears in the observation when its production finishes. If one dies on the same step another is
     produced, the two cancel out, so this can slightly undercount.
     """
-    obs = trajectory.obs  # (T, 16, 16, 27)
+    obs = trajectory.obs  # (T, 16, 16, 29)
     owned = (obs[..., OWNER_SELF_PLANE] == 1) & (obs[..., type_plane] == 1)  # (T, 16, 16) player's units of this type
     counts = owned.sum(axis=(1, 2)).astype(np.int64)  # (T,) how many the player owns at each step
     return int(np.clip(np.diff(counts), 0, None).sum())  # Add up only the increases

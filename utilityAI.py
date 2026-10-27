@@ -1,6 +1,6 @@
 """Utility-AI content for pcgrl.py: what the generator builds, and the PCGRL MDP it learns in.
 
-The generated AI is the Java bot `ai.utility.UtilityAI` (gym_microrts/microrts/src/ai/utility/UtilityAI.java). Its
+The generated AI is the Java bot `ai.utility.UtilityAI` (UtilityAI.java in this directory; main.py compiles it). Its
 behaviour is a grid of tiles (the genome):
 
     rows 0..6    MACRO  - wait / train worker, light, heavy, ranged / build barracks, base
@@ -225,7 +225,7 @@ def check():
                        ("MICRO_CLASSES", MICRO_CLASSES), ("MICRO_OPTIONS", MICRO_OPTIONS),
                        ("MICRO_FEATURES", MICRO_FEATURES), ("CURVES", CURVES)]:
         theirs = [str(s) for s in getattr(UtilityAI, name)]
-        assert theirs == ours, f"UtilityAI.{name} {theirs} != {ours}; rebuild microrts.jar with build.sh"
+        assert theirs == ours, f"UtilityAI.{name} {theirs} != {ours}; check UtilityAI.java"
 
 
 # ---------------------------------------------------------------------------------------------------------------------
