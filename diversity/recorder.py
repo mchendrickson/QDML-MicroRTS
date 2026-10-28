@@ -28,7 +28,7 @@ class GameRecorder:
     """
 
     def __init__(self):
-        self.steps = {p: {"obs": [], "mask": [], "action": []} for p in (0, 1)}  # Per player, one entry per step
+        self.steps = {p: {"obs": [], "mask": [], "resources": [], "action": []} for p in (0, 1)}  # Per player, one entry per step
         self.start_time = None  # Game time when the current step began
 
     def before_step(self, client):
@@ -40,6 +40,8 @@ class GameRecorder:
         for p in (0, 1):
             self.steps[p]["obs"].append(encode_obs(gs.getMatrixObservation(p)).reshape(self.height, self.width, -1))
             self.steps[p]["mask"].append(self._mask(client, gs, p))
+            self.steps[p]["resources"].append(gs.getPlayer(p).getResources())  # Resources
+
 
     def after_step(self, client):
         """Called by play() just after each step: record the actions each player's units started this step."""
@@ -57,8 +59,13 @@ class GameRecorder:
 
     def trajectories(self, winner):
         """The recorded game as (player 0's Trajectory, player 1's Trajectory)."""
-        return tuple(Trajectory(**{k: np.stack(v) for k, v in self.steps[p].items()}, player=p, winner=winner)
-                     for p in (0, 1))
+        trajectories = []
+        for p in (0, 1):
+            fields = {}
+            for key, per_step in self.steps[p].items():
+                fields[key] = np.stack(per_step)  # List of T per-step arrays -> one array with a leading time axis
+            trajectories.append(Trajectory(**fields, player=p, winner=winner))
+        return tuple(trajectories)
 
     def _mask(self, client, gs, player):
         """(H*W, 78) bool legal-action mask for one player, computed the same way the env computes it."""

@@ -18,6 +18,7 @@ class Trajectory:
     action: np.ndarray  # (T, 256, 7) int8      - the actions this player's units actually started each step, as the
                         #                         7 components described in agents.base. All 0 (NOOP) where no action
                         #                         started, including requested actions the game couldn't carry out
+    resources: np.ndarray
     player: int         # 0 or 1 - which player this trajectory belongs to
     winner: object      # 0 (player 0 won), 1 (player 1 won) or None (draw / hit max_steps)
 
