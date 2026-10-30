@@ -6,3 +6,5 @@ gym==0.21.0
 JPype1==1.7.1
 numpy<2
 pillow
+tensorboard
+torch

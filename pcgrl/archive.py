@@ -1,0 +1,85 @@
+"""The MAP-Elites archive: a grid over the behaviour descriptors, keeping the fittest controller structure found in
+each cell."""
+import itertools
+import pickle
+from dataclasses import dataclass
+
+import numpy as np
+
+
+@dataclass
+class Elite:
+    """The best structure found so far for one archive cell."""
+    structure: object  # A Representation's structure (e.g. an FSM)
+    fitness: float  # Higher is better
+    descriptors: np.ndarray  # Behaviour descriptors it was placed by, each in [low, high]
+
+
+class Archive:
+    """Grid of bins_per_dim bins on each descriptor dimension over [low, high]."""
+
+    def __init__(self, num_dims, bins_per_dim=10, low=-1.0, high=1.0):
+        self.num_dims = num_dims  # Number of behaviour descriptors (one per diversity metric)
+        self.bins_per_dim = bins_per_dim
+        self.low, self.high = low, high  # Descriptor range (diversity metrics score in [-1, 1])
+        self.elites = {}  # Cell (tuple of bin indices) -> Elite
+
+    def cell(self, descriptors):
+        """The cell a descriptor vector falls in."""
+        scaled = (np.asarray(descriptors, dtype=np.float64) - self.low) / (self.high - self.low)
+        return tuple(np.clip((scaled * self.bins_per_dim).astype(int), 0, self.bins_per_dim - 1))
+
+    def cell_center(self, cell):
+        """Descriptor vector at the centre of a cell."""
+        return self.low + (np.asarray(cell) + 0.5) / self.bins_per_dim * (self.high - self.low)
+
+    def insert(self, structure, fitness, descriptors):
+        """Keep the structure if its cell is empty or it beats the cell's elite (Algorithm 1, lines 9-10).
+
+        Returns "new" (filled an empty cell), "improved" (replaced a worse elite) or None (not kept).
+        """
+        cell = self.cell(descriptors)
+        current = self.elites.get(cell)
+        if current is not None and fitness <= current.fitness:
+            return None
+        self.elites[cell] = Elite(structure, float(fitness), np.asarray(descriptors))
+        return "new" if current is None else "improved"
+
+    def random_elite(self, rng):
+        """A uniformly random elite's structure (Algorithm 1, line 21), or None if the archive is empty."""
+        if not self.elites:
+            return None
+        cells = list(self.elites)
+        return self.elites[cells[rng.integers(len(cells))]].structure
+
+    def sample_target(self, rng, p_empty=0.5):
+        """Descriptors for the generator to aim at: the centre of an empty cell with probability p_empty (while any
+        are left), otherwise of any cell."""
+        all_cells = list(itertools.product(range(self.bins_per_dim), repeat=self.num_dims))
+        empty = [c for c in all_cells if c not in self.elites]
+        pool = empty if empty and rng.random() < p_empty else all_cells
+        return self.cell_center(pool[rng.integers(len(pool))])
+
+    @property
+    def coverage(self):
+        """Fraction of cells filled."""
+        return len(self.elites) / self.bins_per_dim ** self.num_dims
+
+    @property
+    def qd_score(self):
+        """Sum of the elites' fitnesses: rewards both filling cells and filling them well."""
+        return sum(e.fitness for e in self.elites.values())
+
+    @property
+    def max_fitness(self):
+        """Best fitness in the archive (0 if empty)."""
+        return max((e.fitness for e in self.elites.values()), default=0.0)
+
+    def save(self, path):
+        with open(path, "wb") as f:
+            pickle.dump(self, f)
+
+    @staticmethod
+    def load(path):
+        with open(path, "rb") as f:
+            return pickle.load(f)

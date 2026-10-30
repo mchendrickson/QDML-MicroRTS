@@ -48,6 +48,9 @@ def play(player0, player1, map_path="maps/16x16/basesWorkers16x16.xml", max_step
     if not is_python_agent(player0) and is_python_agent(player1):
         # Java bot vs. Python agent: the bot plays player 0 through a Python wrapper in the self-play env
         player0 = JavaBotAgent(player0, envs.render_client, envs.real_utt, player=0)
+    for p, player in enumerate((player0, player1)):
+        if hasattr(player, "bind"):  # Agents that read the Java game state (e.g. ControllerAgent) need the client
+            player.bind(envs.render_client, envs.real_utt, player=p)
     # Python agents in this game, paired with their env slot (one slot per Python agent, in player order)
     agents = [p for p in (player0, player1) if is_python_agent(p)]
     # Start a new game. Returns observations of shape (num_envs, 16, 16, 27), one per Python agent's slot
