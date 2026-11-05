@@ -7,11 +7,14 @@ import numpy as np
 from gym_microrts import microrts_ai
 
 from agents import ControllerAgent
-from diversity import GameRecorder, HeavyVsLight
+from diversity import GameRecorder
+from diversity.example_metrics import EarlyEconomyVsLateEconomy, HeavyVsLight, RangedVsMelee, WorkersVsCombatants
 from main import play
 
-DEFAULT_MAPS = ("maps/8x8/basesWorkers8x8.xml",)
-DEFAULT_OPPONENTS = (microrts_ai.workerRushAI, microrts_ai.lightRushAI)
+# Games against a bot are deterministic, so different maps (not reps) give different games: 10 maps = 10 games
+# Variant A is skipped: it is identical to basesWorkers8x8.xml
+DEFAULT_MAPS = tuple(f"maps/8x8/basesWorkers8x8{variant}.xml" for variant in ("", *"BCDEFGHIJ"))
+DEFAULT_OPPONENTS = (microrts_ai.lightRushAI,)
 
 
 @dataclass
@@ -33,7 +36,9 @@ class Evaluator:
     def __init__(self, representation, metrics=None, opponents=DEFAULT_OPPONENTS, map_paths=DEFAULT_MAPS, reps=1,
                  max_steps=1000, target_win_rate=None):
         self.representation = representation  # Turns structures into controllers
-        self.metrics = list(metrics) if metrics is not None else [HeavyVsLight()]
+        if metrics is None:  # One archive dimension per metric
+            metrics = [HeavyVsLight(), RangedVsMelee(), WorkersVsCombatants(), EarlyEconomyVsLateEconomy()]
+        self.metrics = list(metrics)
         self.opponents = list(opponents)  # Java bots from microrts_ai
         self.map_paths = list(map_paths)
         self.reps = reps  # Games per (map, opponent). Controllers and most bots are deterministic, so 1 is usual
@@ -41,32 +46,39 @@ class Evaluator:
         self.target_win_rate = target_win_rate
         self.cache = {}  # Structure key -> EvalResult, so re-generated structures aren't replayed
 
-    def evaluate(self, structure):
-        """Play all games for one structure and return its EvalResult."""
-        key = self.representation.key(structure)
-        if key in self.cache:
-            return self.cache[key]
-        trajectories, score = [], 0.0
-        for map_path in self.map_paths:
-            for opponent in self.opponents:
-                for _ in range(self.reps):
-                    agent = ControllerAgent(self.representation.decode(structure), horizon=self.max_steps)
-                    recorder = GameRecorder()
-                    winner = play(agent, opponent, map_path=map_path, max_steps=self.max_steps, render=False,
-                                  verbose=False, recorder=recorder)
-                    trajectory = recorder.trajectories(winner)[0]  # The controller is player 0
-                    trajectories.append(trajectory)
-                    score += 1.0 if trajectory.won else 0.5 if winner is None else 0.0
+    @property
+    def games(self):
+        """Every game a structure plays, as (map path, opponent) pairs."""
+        return [(map_path, opponent) for map_path in self.map_paths for opponent in self.opponents
+                for _ in range(self.reps)]
+
+    def play_game(self, structure, game):
+        """Play one of self.games and return the controller's Trajectory (it is player 0)."""
+        map_path, opponent = self.games[game]
+        agent = ControllerAgent(self.representation.decode(structure), horizon=self.max_steps)
+        recorder = GameRecorder()
+        winner = play(agent, opponent, map_path=map_path, max_steps=self.max_steps, render=False, verbose=False,
+                      recorder=recorder)
+        return recorder.trajectories(winner)[0]
+
+    def summarize(self, trajectories):
+        """The EvalResult of a structure's games."""
+        score = sum(1.0 if t.won else 0.5 if t.winner is None else 0.0 for t in trajectories)
         win_rate = score / len(trajectories)
-        result = EvalResult(
+        return EvalResult(
             fitness=self.fitness(win_rate),
             descriptors=np.array([m.score_games(trajectories) for m in self.metrics]),
             win_rate=win_rate,
             games=len(trajectories),
             mean_steps=float(np.mean([t.num_steps for t in trajectories])),
         )
-        self.cache[key] = result
-        return result
+
+    def evaluate(self, structure):
+        """Play all games for one structure and return its EvalResult."""
+        key = self.representation.key(structure)
+        if key not in self.cache:
+            self.cache[key] = self.summarize([self.play_game(structure, g) for g in range(len(self.games))])
+        return self.cache[key]
 
     def fitness(self, win_rate):
         if self.target_win_rate is None:
@@ -82,13 +94,17 @@ def _init_worker(representation, evaluator_kwargs):
     _worker_evaluator = Evaluator(representation, **evaluator_kwargs)
 
 
-def _evaluate_in_worker(structure):
-    return _worker_evaluator.evaluate(structure)
+def _play_in_worker(task):
+    structure, game = task
+    return _worker_evaluator.play_game(structure, game)
 
 
 class EvaluatorPool:
     """Evaluates batches of structures in parallel worker processes. Each process can host only one JVM, so parallel
-    games need processes, not threads. num_workers=0 evaluates in this process instead."""
+    games need processes, not threads. num_workers=0 evaluates in this process instead.
+
+    Every game is a separate task, so all workers stay busy even when only one structure is being evaluated.
+    """
 
     def __init__(self, representation, evaluator_kwargs=None, num_workers=1):
         evaluator_kwargs = evaluator_kwargs or {}
@@ -99,16 +115,33 @@ class EvaluatorPool:
             # "spawn" starts each worker fresh, so no JVM state is copied from this process
             self.pool = mp.get_context("spawn").Pool(num_workers, _init_worker, (representation, evaluator_kwargs))
         self.cache = {}  # Structure key -> EvalResult, shared across workers
+        self.evaluations = []  # (structure, EvalResult) of every structure evaluated, in order (saved by train.py)
+
+    @property
+    def num_evaluated(self):
+        """Structures that have played their games. Cache hits play nothing, so they don't count."""
+        return len(self.cache)
+
+    def is_evaluated(self, structure):
+        """True if this structure has played its games already (evaluate() would return the cached result)."""
+        return self.local.representation.key(structure) in self.cache
 
     def evaluate(self, structures):
         """Returns one EvalResult per structure, in order. Structures seen before aren't replayed."""
         keys = [self.local.representation.key(s) for s in structures]
         todo = {k: s for k, s in zip(keys, structures) if k not in self.cache}  # Unique, unevaluated structures
-        if self.pool is not None:
-            results = self.pool.map(_evaluate_in_worker, list(todo.values()), chunksize=1)
+        if self.pool is None:
+            results = (self.local.evaluate(s) for s in todo.values())
         else:
-            results = [self.local.evaluate(s) for s in todo.values()]
-        self.cache.update(zip(todo, results))
+            num_games = len(self.local.games)
+            tasks = [(s, g) for s in todo.values() for g in range(num_games)]
+            # imap returns games in task order, so each structure is scored as soon as its own games are back, and its
+            # trajectories (several MB each) can be freed rather than held until the whole batch finishes
+            games = self.pool.imap(_play_in_worker, tasks, chunksize=1)
+            results = (self.local.summarize([next(games) for _ in range(num_games)]) for _ in todo)
+        for (k, s), result in zip(todo.items(), results):
+            self.cache[k] = result
+            self.evaluations.append((s, result))
         return [self.cache[k] for k in keys]
 
     def close(self):

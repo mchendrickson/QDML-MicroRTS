@@ -3,8 +3,8 @@
 Each episode: start from a random elite (or a random structure) and a target archive cell, then build the controller
 with the representation's edit actions (e.g. add node, add edge, delete node) until the generator chooses "stop" or
 the edit budget runs out. The finished structure is played (EvaluateIndividual) and rewarded for landing near the
-target cell, winning, and improving the archive. Every evaluated structure is offered to the archive, so training the
-generator *is* the MAP-Elites main loop.
+target cell, its quality, and improving the archive. Every evaluated structure is offered to the archive, so training
+the generator *is* the MAP-Elites main loop.
 
 The envs are vectorised in this process: edits are cheap, and the archive stays in one place. Only the games are
 played in parallel, by an EvaluatorPool. The structures of all envs that finish on the same step are evaluated as
@@ -24,17 +24,23 @@ class ControllerGenVecEnv:
 
     max_edits:       edits allowed per episode before the build is stopped.
     edit_penalty:    reward lost per edit, so the generator learns to stop once the controller is good.
-    fitness_weight:  weight of the structure's fitness in the final reward.
+    fitness_weight:  weight of the structure's quality in the final reward: its fitness or, when the archive has a
+                     min_win_rate, min(win_rate / min_win_rate, 1), which rises until the controller is good enough
+                     and is flat above that.
     improve_bonus:   extra final reward when the structure fills or improves an archive cell.
+    repeat_penalty:  final reward for a structure that was evaluated before (e.g. an elite submitted unchanged),
+                     instead of the distance, quality and improvement terms. Without it, stopping at once on a good
+                     elite earns more than editing, and the generator learns to copy rather than create.
     p_start_elite:   chance an episode starts from an elite rather than a random structure (once any exist).
     """
 
     def __init__(self, representation, archive, evaluator, num_envs, max_edits=32, edit_penalty=0.01,
-                 fitness_weight=0.5, improve_bonus=0.5, p_start_elite=0.8, seed=None):
+                 fitness_weight=0.5, improve_bonus=0.5, repeat_penalty=1.0, p_start_elite=0.8, seed=None):
         self.representation, self.archive, self.evaluator = representation, archive, evaluator
         self.num_envs = num_envs
         self.max_edits = max_edits
         self.edit_penalty, self.fitness_weight, self.improve_bonus = edit_penalty, fitness_weight, improve_bonus
+        self.repeat_penalty = repeat_penalty
         self.p_start_elite = p_start_elite
         self.rng = np.random.default_rng(seed)
         obs_size = representation.obs_size + archive.num_dims + 1
@@ -71,14 +77,28 @@ class ControllerGenVecEnv:
         finished = np.flatnonzero(dones)
         if len(finished):
             structures = [self.structures[i] for i in finished]
-            for i, structure, result in zip(finished, structures, self.evaluator.evaluate(structures)):
-                status = self.archive.insert(structure, result.fitness, result.descriptors)
+            # A structure counts as a repeat if it was evaluated before, or another env finished it earlier this step
+            repeats, keys = [], set()
+            for structure in structures:
+                key = self.representation.key(structure)
+                repeats.append(self.evaluator.is_evaluated(structure) or key in keys)
+                keys.add(key)
+            results = self.evaluator.evaluate(structures)
+            for i, structure, result, repeat in zip(finished, structures, results, repeats):
+                quality = (result.fitness if self.archive.min_win_rate is None
+                           else min(result.win_rate / self.archive.min_win_rate, 1.0))
                 # Distance to the target, scaled to [0, 1] by the longest possible distance in descriptor space
                 span = self.archive.high - self.archive.low
                 dist = np.linalg.norm(result.descriptors - self.targets[i]) / (span * np.sqrt(self.archive.num_dims))
-                rewards[i] += -dist + self.fitness_weight * result.fitness + self.improve_bonus * (status is not None)
-                infos[i]["eval"] = dict(fitness=result.fitness, win_rate=result.win_rate, dist=dist,
-                                        mean_steps=result.mean_steps, improved=float(status is not None))
+                if repeat:  # Already offered to the archive when it was first evaluated
+                    status = None
+                    rewards[i] -= self.repeat_penalty
+                else:
+                    status = self.archive.insert(structure, result)
+                    rewards[i] += -dist + self.fitness_weight * quality + self.improve_bonus * (status is not None)
+                infos[i]["eval"] = dict(fitness=result.fitness, win_rate=result.win_rate, quality=quality, dist=dist,
+                                        mean_steps=result.mean_steps, improved=float(status is not None),
+                                        repeat=float(repeat))
         self.episode_return += rewards
         for i in finished:
             infos[i]["episode"] = {"r": self.episode_return[i], "l": self.steps[i]}
