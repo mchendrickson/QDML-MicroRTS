@@ -56,7 +56,7 @@ class RangedVsMelee(Metric):
         melee = count_produced(trajectory, LIGHT_PLANE) + count_produced(trajectory, HEAVY_PLANE)
         if ranged + melee == 0: # Produced neither: no preference either way
             return 0.0
-        return (ranged - melee) / (ranged + melee) # Ranges from -1 (all ranged) to 1 (all melee)
+        return (melee - ranged) / (ranged + melee) # Ranges from -1 (all ranged) to 1 (all melee)
 
 class WorkersVsCombatants(Metric):
     """Balance between the workers produced vs combatants the player produced.
@@ -64,8 +64,8 @@ class WorkersVsCombatants(Metric):
     -1 = only workers, 1 = only combatants, 0 = an equal number of each (or none of either).
     """
     def score(self, trajectory):
-        combatants = count_produced(trajectory, LIGHT_PLANE) + count_produced(trajectory, LIGHT_PLANE) + count_produced(trajectory, HEAVY_PLANE)
-        workers = count_produced(trajectory, WORKER_PLANE) - 1 # player spawns with 1 worker
+        combatants = count_produced(trajectory, LIGHT_PLANE) + count_produced(trajectory, RANGED_PLANE) + count_produced(trajectory, HEAVY_PLANE)
+        workers = count_produced(trajectory, WORKER_PLANE) # count_produced skips units owned at step 0, e.g. the starting worker
         if combatants + workers == 0:
             return 0.0
         return (combatants - workers) / (combatants + workers)
@@ -81,8 +81,7 @@ class EarlyEconomyVsLateEconomy(Metric):
         half = trajectory.num_steps // 2
         resources_first_half = resources_generated(trajectory, start=0, end=half)
         resources_total = resources_generated(trajectory)
-        percentage_first_half = resources_first_half / resources_total
-
         if resources_total == 0: # Nothing happened in this game
             return 0.0
+        percentage_first_half = resources_first_half / resources_total
         return -((2 * percentage_first_half) - 1)
