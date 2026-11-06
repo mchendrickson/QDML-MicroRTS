@@ -1,6 +1,35 @@
 # Requires Python 3.9 (gym-microrts needs <3.10) and Java 8+ on PATH.
 # gym 0.21's setup.py needs old build tools; install these first:
 #   pip install "pip<24.1" "setuptools==65.5.0" "wheel==0.38.4"
+
+# MicroRTS seems to work fine with python 3.10. Install with the following commands:
+# uv python install 3.10
+# uv venv --seed --python 3.10 .venv-py310
+# source .venv-py310/bin/activate
+# 
+# python -m pip install \
+#   "pip<24.1" \
+#   "setuptools==65.5.0" \
+#   "wheel==0.38.4"
+# 
+# python -m pip install \
+#   "gym==0.21.0" \
+#   "JPype1==1.7.1" \
+#   "numpy<2" \
+#   pillow
+# 
+# python -m pip install \
+#   --ignore-requires-python \
+#   "gym-microrts==0.6.0"
+
+# To install torch on AMD systems, first install ROCm 10.1.0 core SDK from the
+# following page: https://rocm.docs.amd.com/en/latest/install/rocm.html
+# Then run the follwing command:
+# python -m pip install --index-url https://stable.repo.amd.com/rocm/whl-next/ \
+#     "torch[device-gfx1100]==2.14.0+rocm10.1.0" \
+#     "torchvision[device-gfx1100]==0.29.0a0+rocm10.1.0" \
+#     "torchaudio==2.11.0.3+rocm10.1.0"
+
 gym-microrts==0.6.0
 gym==0.21.0
 JPype1==1.7.1
