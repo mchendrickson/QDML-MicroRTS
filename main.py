@@ -48,6 +48,9 @@ def play(player0, player1, map_path="maps/16x16/basesWorkers16x16.xml", max_step
     if not is_python_agent(player0) and is_python_agent(player1):
         # Java bot vs. Python agent: the bot plays player 0 through a Python wrapper in the self-play env
         player0 = JavaBotAgent(player0, envs.render_client, envs.real_utt, player=0)
+    for p, player in enumerate((player0, player1)):
+        if hasattr(player, "bind"):  # Agents that read the Java game state (e.g. ControllerAgent) need the client
+            player.bind(envs.render_client, envs.real_utt, player=p)
     # Python agents in this game, paired with their env slot (one slot per Python agent, in player order)
     agents = [p for p in (player0, player1) if is_python_agent(p)]
     # Start a new game. Returns observations of shape (num_envs, 16, 16, 27), one per Python agent's slot
@@ -111,8 +114,9 @@ def evaluate_diversity(player0, player1, metrics=None, num_games=2, verbose=True
     """
     # Imported here because diversity.evaluator imports play() from this file
     from diversity import DiversityEvaluator, HeavyVsLight
+    from diversity.example_metrics import EarlyEconomyVsLateEconomy, RangedVsMelee, WorkersVsCombatants
     if metrics is None:
-        metrics = [HeavyVsLight()]  # Default metrics; one score per metric, in this order
+        metrics = [HeavyVsLight(), RangedVsMelee(), WorkersVsCombatants(), EarlyEconomyVsLateEconomy()]  # Default metrics; one score per metric, in this order
     evaluator = DiversityEvaluator(metrics, num_games=num_games, **evaluator_kwargs)
     scores = evaluator.evaluate(player0, player1)  # Play and record the games, then score both players
     if verbose:
@@ -126,10 +130,10 @@ def evaluate_diversity(player0, player1, metrics=None, num_games=2, verbose=True
 if __name__ == '__main__':  # Only run when executed as a script, not when imported
     # Pick the two players here. Each can be a Python Agent subclass (e.g. RandomAgent(seed=0)) or a Java bot from
     # microrts_ai (e.g. microrts_ai.coacAI, microrts_ai.workerRushAI, microrts_ai.lightRushAI).
-    #play(RandomAgent(seed=0), microrts_ai.coacAI, step_speed=50)
+    # play(microrts_ai.lightRushAI, microrts_ai.lightRushAI, step_speed=50)
 
     # Measure both players' diversity from games between them, and print each player's scores
-    evaluate_diversity(RandomAgent(), microrts_ai.POHeavyRush, num_games=5, verbose=True)
+    evaluate_diversity(microrts_ai.lightRushAI, microrts_ai.lightRushAI, num_games=5, verbose=True)
     if sys.platform == "darwin":  # On macOS, shutting down the JVM at exit can hang
         sys.stdout.flush()  # Make sure the printed result appears before the hard exit
         os._exit(0)  # Kill the process right away, skipping the JVM shutdown

@@ -7,8 +7,10 @@ from diversity.metric import Metric  # The abstract base class every metric inhe
 # hit points 0-4, resources 5-9, owner 10-12 (none, this player, opponent),
 # unit type 13-20 (none, resource, base, barracks, worker, light, heavy, ranged), unit action 21-26
 OWNER_SELF_PLANE = 11  # 1 where the unit belongs to the player being measured
+WORKER_PLANE = 17
 LIGHT_PLANE = 18  # 1 where the unit is a light unit
 HEAVY_PLANE = 19  # 1 where the unit is a heavy unit
+RANGED_PLANE = 20
 
 
 def count_produced(trajectory, type_plane):
@@ -23,6 +25,13 @@ def count_produced(trajectory, type_plane):
     return int(np.clip(np.diff(counts), 0, None).sum())  # Add up only the increases
 
 
+def resources_generated(trajectory, start=0, end=None):
+    """Total resources the player gained between steps start and end (increases in its bank,
+ignoring spending)."""
+    bank = trajectory.resources[start:end]  # (steps in range,) resources banked at each step
+    return int(np.clip(np.diff(bank), 0, None).sum())  # Add up only the increases
+
+
 class HeavyVsLight(Metric):
     """Balance between the heavy and light units the player produced.
 
@@ -35,3 +44,44 @@ class HeavyVsLight(Metric):
         if light + heavy == 0:  # Produced neither: no preference either way
             return 0.0
         return (heavy - light) / (heavy + light)  # Ranges from -1 (all light) to 1 (all heavy)
+
+class RangedVsMelee(Metric):
+    """Balance between the ranged and melee units the player produced.
+
+    -1 = only ranged units, 1 = only melee units, 0 = an equal number of each (or none of either).
+    """
+
+    def score(self, trajectory):
+        ranged = count_produced(trajectory, RANGED_PLANE)
+        melee = count_produced(trajectory, LIGHT_PLANE) + count_produced(trajectory, HEAVY_PLANE)
+        if ranged + melee == 0: # Produced neither: no preference either way
+            return 0.0
+        return (melee - ranged) / (ranged + melee) # Ranges from -1 (all ranged) to 1 (all melee)
+
+class WorkersVsCombatants(Metric):
+    """Balance between the workers produced vs combatants the player produced.
+
+    -1 = only workers, 1 = only combatants, 0 = an equal number of each (or none of either).
+    """
+    def score(self, trajectory):
+        combatants = count_produced(trajectory, LIGHT_PLANE) + count_produced(trajectory, RANGED_PLANE) + count_produced(trajectory, HEAVY_PLANE)
+        workers = count_produced(trajectory, WORKER_PLANE) # count_produced skips units owned at step 0, e.g. the starting worker
+        if combatants + workers == 0:
+            return 0.0
+        return (combatants - workers) / (combatants + workers)
+
+
+class EarlyEconomyVsLateEconomy(Metric):
+    """ Determine whether most of the resources are made in the beginning of the game or late in the game
+
+    -1 is a super early economic boom, 1 is super late rolling economy.
+    """
+
+    def score(self, trajectory):
+        half = trajectory.num_steps // 2
+        resources_first_half = resources_generated(trajectory, start=0, end=half)
+        resources_total = resources_generated(trajectory)
+        if resources_total == 0: # Nothing happened in this game
+            return 0.0
+        percentage_first_half = resources_first_half / resources_total
+        return -((2 * percentage_first_half) - 1)
