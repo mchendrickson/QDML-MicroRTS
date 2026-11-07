@@ -17,24 +17,43 @@ ACTION_SPLITS = np.cumsum([6, 4, 4, 4, 4, 7, 49])[:-1]
 
 
 class Agent(ABC):
-    """Base class for Python agents. main.play() calls act(obs, mask) once per game step.
+    """
+    Base class for Python agents. main.play() calls act(obs, mask) once per game step.
 
     To make a new agent, subclass this and implement act(). It can't be instantiated until act() exists.
     """
 
-    @abstractmethod
-    def act(self, obs, mask):
-        """Choose this player's action for one game step.
-
-        Input:  obs  - int array of shape (16, 16, 27): for every cell, a one-hot encoding of hit points (5),
-                       resources (5), owner (3: none/this player/opponent), unit type (8: none + 7 types)
-                       and current unit action (6).
-                mask - int array of shape (num_cells, 78); 1 = that option is currently legal for this player.
-        Output: int32 array of shape (num_cells * 7,), i.e. 7 action components for every cell.
-                Cells that don't hold one of this player's units are ignored by the env.
-        """
 
     @staticmethod
     def split_mask(cell_mask):
         """Split one cell's 78-long mask into its 7 component masks (in the order listed above)."""
         return np.split(cell_mask, ACTION_SPLITS)
+    
+    @staticmethod
+    def is_py(player):
+        """
+        Return True if the given player is a Python agent (subclass of Agent), rather than a Java bot.
+        """
+        return isinstance(player, Agent)
+    
+    @staticmethod
+    def name(player):
+        """
+        Readable name for a player: the Java bot's function name or the Python agent's class name.
+        """
+        return getattr(player, "__name__", type(player).__name__)
+    
+    
+    @abstractmethod
+    def act(self, obs, mask):
+        """
+        Choose this player's action for one game step.
+
+        Input:  obs  - int array of shape (16, 16, 27): for every cell, a one-hot encoding of hit points (5),
+                        resources (5), owner (3: none/this player/opponent), unit type (8: none + 7 types)
+                        and current unit action (6).
+                mask - int array of shape (num_cells, 78); 1 = that option is currently legal for this player.
+        Output: int32 array of shape (num_cells * 7,), i.e. 7 action components for every cell.
+                Cells that don't hold one of this player's units are ignored by the env.
+        """
+        pass
