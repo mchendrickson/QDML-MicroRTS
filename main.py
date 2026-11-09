@@ -130,10 +130,10 @@ def evaluate_diversity(player0, player1, metrics=None, num_games=2, verbose=True
 if __name__ == '__main__':  # Only run when executed as a script, not when imported
     # Pick the two players here. Each can be a Python Agent subclass (e.g. RandomAgent(seed=0)) or a Java bot from
     # microrts_ai (e.g. microrts_ai.coacAI, microrts_ai.workerRushAI, microrts_ai.lightRushAI).
-    # play(microrts_ai.lightRushAI, microrts_ai.lightRushAI, step_speed=50)
+    play(microrts_ai.randomAI, microrts_ai.randomAI, step_speed=50)
 
     # Measure both players' diversity from games between them, and print each player's scores
-    evaluate_diversity(microrts_ai.lightRushAI, microrts_ai.lightRushAI, num_games=5, verbose=True)
+    # evaluate_diversity(microrts_ai.lightRushAI, microrts_ai.lightRushAI, num_games=5, verbose=True)
     if sys.platform == "darwin":  # On macOS, shutting down the JVM at exit can hang
         sys.stdout.flush()  # Make sure the printed result appears before the hard exit
         os._exit(0)  # Kill the process right away, skipping the JVM shutdown
