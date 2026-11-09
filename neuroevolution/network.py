@@ -14,22 +14,32 @@ PATCH_SIZE = 2  # The convolution reads the map in non-overlapping 2x2 patches, 
 NUM_ACTION_OUTPUTS = 78  # One network output per option in a cell's action mask (layout described in agents.base)
 
 
-class ObsNetwork(nn.Module):
-    """Maps one observation to 78 scores: (8, 8, 27) -> (4, 4, filters) -> flatten -> hidden layer -> 78.
+DEFAULT_HIDDEN = (32, 32, 32)  # Sizes of the hidden layers, in order
 
-    hidden=0 drops the hidden layer, so the flattened convolution output feeds the 78 outputs directly.
+
+class ObsNetwork(nn.Module):
+    """Maps one observation to 78 scores: (8, 8, 27) -> (4, 4, filters) -> flatten -> hidden layers -> 78.
+
+    hidden lists the hidden layer sizes in order (a single int means one layer); an empty list or 0 drops them, so the
+    flattened convolution output feeds the 78 outputs directly.
     get_params() and set_params() turn all the weights into one flat vector and back, which is what EvoTorch evolves.
     """
 
-    def __init__(self, filters=4, hidden=32, num_outputs=NUM_ACTION_OUTPUTS):
+    def __init__(self, filters=4, hidden=DEFAULT_HIDDEN, num_outputs=NUM_ACTION_OUTPUTS):
         super().__init__()
+        if isinstance(hidden, int):  # One layer, as networks saved before multiple hidden layers store it
+            hidden = [hidden] if hidden > 0 else []
+        hidden = [int(size) for size in hidden]
+        if any(size <= 0 for size in hidden):
+            raise ValueError(f"Hidden layer sizes must be positive, got {hidden}.")
         self.config = {"filters": filters, "hidden": hidden, "num_outputs": num_outputs}  # Enough to rebuild it
         side = OBS_SHAPE[0] // PATCH_SIZE  # Width and height of the map after the convolution
         layers = [nn.Conv2d(OBS_SHAPE[2], filters, kernel_size=PATCH_SIZE, stride=PATCH_SIZE), nn.Tanh(), nn.Flatten()]
-        if hidden > 0:
-            layers += [nn.Linear(side * side * filters, hidden), nn.Tanh(), nn.Linear(hidden, num_outputs)]
-        else:
-            layers.append(nn.Linear(side * side * filters, num_outputs))
+        width = side * side * filters
+        for size in hidden:
+            layers += [nn.Linear(width, size), nn.Tanh()]
+            width = size
+        layers.append(nn.Linear(width, num_outputs))
         self.layers = nn.Sequential(*layers)
         self.requires_grad_(False)  # Weights are only ever set by evolution, never by gradients
 

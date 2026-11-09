@@ -3,10 +3,11 @@
 Evolves the weights of a fixed network with EvoTorch and plays it against baseline agents:
 
 ```
-(8, 8, 27) → convolution unit → (4, 4, filters) → flatten → hidden layer → 78 scores → one legal action per unit
+(8, 8, 27) → convolution unit → (4, 4, filters) → flatten → hidden layers → 78 scores → one legal action per unit
 ```
 
-EvoTorch evolves one flat vector of weights (about 5,100 with the defaults), so the network's shape never changes.
+`--hidden` sets the hidden layer sizes (default `32 32 32`). EvoTorch evolves one flat vector of weights (about 7,200
+with the defaults), so the network's shape never changes.
 
 ## Search algorithms
 
@@ -63,7 +64,9 @@ to change that (lower is slower, 0 is as fast as possible), or use `--no-render`
 
 ## Fitness
 
-A network's fitness is its mean over its games of:
+A network plays every opponent on every map. Its fitness averages over maps and is weighted over opponents by
+`--opponent-weights` (equal by default; `--opponents lightRushAI POHeavyRush coacAI --opponent-weights 0.8 0.1 0.1`
+makes `lightRushAI` count for 80%). Each game scores:
 
 ```
 result (win 1, draw 0.5, loss 0) + 0.1 · (resources gathered / 20 + units produced / 10 + opponent units lost / 10)

@@ -54,17 +54,18 @@ def game_fitness(trajectory):
     return result + PROGRESS_WEIGHT * progress
 
 
-def evaluate_params(params, config, opponents, map_paths, max_steps):
-    """Fitness of the network with this config and weights: its mean game_fitness over every (map, opponent) pair."""
+def evaluate_params(params, config, opponents, map_paths, max_steps, opponent_weights=None):
+    """Fitness of the network with this config and weights: its game_fitness over every (map, opponent) pair, averaged
+    over maps and weighted over opponents by opponent_weights (one per opponent; None = equal weights)."""
     agent = ObsNetworkAgent(network_from_params(config, params))
-    fitnesses = []
-    for map_path in map_paths:
-        for name in opponents:
+    fitnesses = np.zeros((len(map_paths), len(opponents)))
+    for i, map_path in enumerate(map_paths):
+        for j, name in enumerate(opponents):
             recorder = GameRecorder()
             winner = play(agent, make_opponent(name), map_path=map_path, max_steps=max_steps, render=False,
                           verbose=False, recorder=recorder)
-            fitnesses.append(game_fitness(recorder.trajectories(winner)[0]))
-    return float(np.mean(fitnesses))
+            fitnesses[i, j] = game_fitness(recorder.trajectories(winner)[0])
+    return float(np.average(fitnesses.mean(axis=0), weights=opponent_weights))
 
 
 def init_worker():
@@ -83,12 +84,12 @@ class GameProblem(Problem):
     """
 
     def __init__(self, network_config, opponents, map_paths, max_steps, num_workers, init_center, init_stdev,
-                 seed=None):
+                 seed=None, opponent_weights=None):
         self.network_config = network_config
         self.init_center = torch.as_tensor(init_center, dtype=torch.float32)
         self.init_stdev = init_stdev
         self.fitness = partial(evaluate_params, config=network_config, opponents=opponents, map_paths=map_paths,
-                               max_steps=max_steps)  # A partial of a module-level function, so it can go to workers
+                               max_steps=max_steps, opponent_weights=opponent_weights)  # Module-level, so it can go to workers
         super().__init__("max", solution_length=ObsNetwork(**network_config).num_params(), dtype=torch.float32,
                          seed=seed)
         # "spawn" starts each worker fresh, so no JVM state is copied from this process

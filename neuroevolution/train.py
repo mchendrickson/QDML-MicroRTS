@@ -19,7 +19,7 @@ import torch
 
 from neuroevolution.algorithms import Algorithm, make_searcher
 from neuroevolution.evaluate import DEFAULT_MAP, DEFAULT_OPPONENT, GameProblem, make_opponent
-from neuroevolution.network import ObsNetwork, network_from_params, save_network
+from neuroevolution.network import DEFAULT_HIDDEN, ObsNetwork, network_from_params, save_network
 
 
 def parse_args():
@@ -33,9 +33,13 @@ def parse_args():
     parser.add_argument("--generations", type=int, default=20)
     parser.add_argument("--stdev-init", type=float, default=0.1, help="Initial spread of the search around its centre (ga, cosyne: mutation size)")
     parser.add_argument("--filters", type=int, default=4, help="Convolution filters; 16 hidden-layer inputs per filter")
-    parser.add_argument("--hidden", type=int, default=32, help="Hidden layer size (0 = no hidden layer)")
+    parser.add_argument("--hidden", type=int, nargs="*", default=list(DEFAULT_HIDDEN),
+                        help="Hidden layer sizes in order, e.g. --hidden 32 32 32 (none given = no hidden layer)")
     parser.add_argument("--opponents", nargs="+", default=[DEFAULT_OPPONENT],
                         help="Opponents every network plays: \"random\" (Python RandomAgent) or microrts_ai bot names")
+    parser.add_argument("--opponent-weights", type=float, nargs="+", default=None,
+                        help="How much each opponent's games count toward fitness, one per opponent, e.g. 0.8 0.1 0.1 "
+                             "(default: equal)")
     parser.add_argument("--maps", nargs="+", default=[DEFAULT_MAP], help="8x8 maps every network plays on")
     parser.add_argument("--max-steps", type=int, default=2000, help="Step limit per game")
     parser.add_argument("--num-workers", type=int, default=20,
@@ -75,6 +79,9 @@ def main():
     args = parse_args()
     for name in args.opponents:
         make_opponent(name)  # Stop on a misspelled opponent now, not after the workers have started
+    if args.opponent_weights is not None and (len(args.opponent_weights) != len(args.opponents)
+                                              or min(args.opponent_weights) < 0 or sum(args.opponent_weights) <= 0):
+        sys.exit("--opponent-weights needs one non-negative weight per opponent, with a positive total.")
     run_dir = os.path.join(args.runs_dir, f"{args.exp_name}__{args.seed}__{int(time.time())}")
     os.makedirs(run_dir)
     with open(os.path.join(run_dir, "args.json"), "w") as f:  # Every setting the run used
@@ -87,7 +94,8 @@ def main():
     network = ObsNetwork(filters=args.filters, hidden=args.hidden)  # PyTorch's own initial weights are the start point
     center = network.get_params()
     problem = GameProblem(network.config, args.opponents, args.maps, args.max_steps, args.num_workers,
-                          init_center=center, init_stdev=args.stdev_init, seed=args.seed)
+                          init_center=center, init_stdev=args.stdev_init, seed=args.seed,
+                          opponent_weights=args.opponent_weights)
     log = TrainingLog(run_dir, network.config)
     print(f"{network.num_params()} weights, {args.algorithm}", flush=True)
     try:
