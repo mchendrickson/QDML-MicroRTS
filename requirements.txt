@@ -13,5 +13,6 @@ qdpy==0.1.2.2
 
 matplotlib~=3.5.3
 tensorboard
+wandb
 torch
 pyyaml

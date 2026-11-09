@@ -4,8 +4,9 @@ Run from the repository root:
 
     .venv/bin/python -m pcgrl.train --config pcgrl/configs/default.yaml
     .venv/bin/tensorboard --logdir runs
+    .venv/bin/python -m pcgrl.train --config pcgrl/configs/default.yaml --logger wandb   # log to Weights & Biases
 
-Writes TensorBoard logs, the settings (args.json), the generator (generator.pt), the archive (archive.pkl) and every
+Writes TensorBoard or wandb logs, the settings (args.json), the generator (generator.pt), the archive (archive.pkl) and every
 evaluated structure (evaluations.pkl) to runs/<run name>/.
 """
 import argparse
@@ -46,6 +47,10 @@ def parse_args():
     parser.add_argument("--torch-deterministic", action=flag, default=True)
     parser.add_argument("--cuda", action=flag, default=True, help="Use the GPU if one is available")
     parser.add_argument("--runs-dir", default="runs", help="Where run folders are written")
+    parser.add_argument("--logger", choices=["tensorboard", "wandb"], default="tensorboard",
+                        help="Where metrics are logged")
+    parser.add_argument("--wandb-project", default="qdml-microrts", help="wandb project (with --logger wandb)")
+    parser.add_argument("--wandb-entity", default=None, help="wandb team or user (default: your default entity)")
     parser.add_argument("--representation", default="pcgrl.fsm:FSMRepresentation",
                         help="Representation subclass to build controllers with, as module:Class")
 
@@ -127,6 +132,38 @@ def load_representation(path):
     return getattr(importlib.import_module(module), name)()
 
 
+class WandbWriter:
+    """The part of SummaryWriter's interface train.py uses, logging to Weights & Biases instead. Each metric is
+    plotted against its own x-axis: archive_by_evals/ against evaluations, everything else against global_step."""
+
+    def __init__(self, args, run_name, run_dir):
+        import wandb
+        self.wandb = wandb
+        wandb.init(project=args.wandb_project, entity=args.wandb_entity, name=run_name, dir=run_dir,
+                   config=vars(args))
+        wandb.define_metric("global_step")
+        wandb.define_metric("evaluations")
+        wandb.define_metric("archive_by_evals/*", step_metric="evaluations")
+        wandb.define_metric("*", step_metric="global_step")
+
+    def add_scalar(self, tag, value, step):
+        x_axis = "evaluations" if tag.startswith("archive_by_evals/") else "global_step"
+        self.wandb.log({tag: value, x_axis: step})
+
+    def add_text(self, tag, text):
+        pass  # The settings are already the run's config
+
+    def close(self):
+        self.wandb.finish()
+
+
+def make_writer(args, run_name, run_dir):
+    if args.logger == "wandb":
+        os.makedirs(run_dir, exist_ok=True)
+        return WandbWriter(args, run_name, run_dir)
+    return SummaryWriter(run_dir)
+
+
 def log_archive(writer, archive, global_step, evaluations):
     """Log the archive against edit steps (archive/) and against evaluations (archive_by_evals/), the axis to compare
     methods on."""
@@ -141,7 +178,7 @@ def main():
     args = parse_args()
     run_name = f"{args.exp_name}__{args.seed}__{int(time.time())}"
     run_dir = os.path.join(args.runs_dir, run_name)
-    writer = SummaryWriter(run_dir)
+    writer = make_writer(args, run_name, run_dir)
     writer.add_text("hyperparameters",
                     "|param|value|\n|-|-|\n%s" % "\n".join(f"|{k}|{v}|" for k, v in vars(args).items()))
     with open(os.path.join(run_dir, "args.json"), "w") as f:  # Every setting the run used

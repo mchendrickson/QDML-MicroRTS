@@ -21,6 +21,10 @@ Run from the repository root:
 .venv/bin/tensorboard --logdir runs
 ```
 
+To log to [Weights & Biases](https://wandb.ai) instead, run `.venv/bin/wandb login` once, then add
+`--logger wandb` (and optionally `--wandb-project`, `--wandb-entity`). The run's settings become the wandb config,
+and `archive_by_evals/` metrics are plotted against `evaluations`.
+
 Smoke test (about 15 s):
 
 ```
@@ -43,7 +47,7 @@ seeds play the same number of games:
 ```
 
 Each run writes to `runs/<exp-name>__<seed>__<time>/`:
-- TensorBoard logs;
+- TensorBoard logs, or with `--logger wandb` the local wandb files (`wandb/`);
 - `args.json`, every setting the run used;
 - `evaluations.pkl`, every evaluated structure with its `EvalResult`, in order. `Archive.from_evaluations` rebuilds
   an archive from it with another `min_win_rate` or `bins_per_dim`, to report how sensitive results are to them

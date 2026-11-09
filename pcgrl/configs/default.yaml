@@ -12,6 +12,9 @@ seed: 1
 torch_deterministic: true
 cuda: true                    # Use the GPU if one is available
 runs_dir: runs                # Where run folders are written
+logger: tensorboard           # Where metrics are logged: tensorboard or wandb
+wandb_project: qdml-microrts  # wandb project (with logger: wandb)
+wandb_entity: null            # wandb team or user (null = your default entity)
 representation: pcgrl.fsm:FSMRepresentation  # Representation subclass to build controllers with, as module:Class
 
 # Evaluation (EvaluateIndividual): every structure plays every opponent on every map, reps times
