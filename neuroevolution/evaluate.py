@@ -1,18 +1,19 @@
-"""Plays genomes against opponents, scores their games, and runs those games in parallel during training."""
+"""Plays networks against opponents, scores their games, and runs those games in parallel during training."""
 import multiprocessing as mp
 from functools import partial
 
 import numpy as np
+import torch
+from evotorch import Problem
 from gym_microrts import microrts_ai
-from nevopy.processing.base_scheduler import ProcessingScheduler
 
 from agents import RandomAgent
 from diversity import GameRecorder
 from diversity.example_metrics import get_all_units, resources_generated
 from main import play
-from neuroevolution.network import ObsNeatAgent, genome_from_state, genome_state
+from neuroevolution.network import ObsNetwork, ObsNetworkAgent, network_from_params
 
-DEFAULT_MAP = "maps/16x16/basesWorkers16x16.xml"  # The network expects a 16x16 map
+DEFAULT_MAP = "maps/8x8/basesWorkers8x8.xml"  # The network expects an 8x8 map
 DEFAULT_OPPONENT = "randomBiasedAI"
 OPPONENT_OWNER_PLANE = 12  # Observation plane that is 1 where a unit belongs to the opponent
 
@@ -41,7 +42,7 @@ def opponent_units_lost(trajectory):
 
 
 def game_fitness(trajectory):
-    """Score one game, always >= 0 (NEvoPy shares out offspring by fitness, which breaks on negative values).
+    """Score one game, between 0 and 1.3.
 
     The result (win 1, draw 0.5, loss 0) decides most of it. Early networks almost never win, so that alone would give
     selection nothing to work with: progress adds up to 0.3 more, for gathering, producing and killing.
@@ -53,9 +54,9 @@ def game_fitness(trajectory):
     return result + PROGRESS_WEIGHT * progress
 
 
-def evaluate_state(state, opponents, map_paths, max_steps):
-    """Fitness of a genome_state(): its mean game_fitness over every (map, opponent) pair."""
-    agent = ObsNeatAgent(genome_from_state(state))
+def evaluate_params(params, config, opponents, map_paths, max_steps):
+    """Fitness of the network with this config and weights: its mean game_fitness over every (map, opponent) pair."""
+    agent = ObsNetworkAgent(network_from_params(config, params))
     fitnesses = []
     for map_path in map_paths:
         for name in opponents:
@@ -66,28 +67,47 @@ def evaluate_state(state, opponents, map_paths, max_steps):
     return float(np.mean(fitnesses))
 
 
-class GameScheduler(ProcessingScheduler):
-    """Tells NEvoPy how to score a generation: func runs on each genome's plain-data state, in worker processes.
+def init_worker():
+    """Each worker runs one small network: one thread each stops 20 workers fighting over the CPU's cores."""
+    torch.set_num_threads(1)
 
-    Each process can host only one JVM, so parallel games need processes. NEvoPy's own schedulers can't be used for
-    those, because they would have to pickle the genomes (see network.genome_state). num_workers=0 plays in this process.
+
+class GameProblem(Problem):
+    """The EvoTorch problem: maximise the fitness of an ObsNetwork's weights, playing a batch's games in parallel.
+
+    Each process can host only one JVM, so parallel games need processes. EvoTorch's own num_actors would start them
+    with ray; a plain process pool does the same job with less to go wrong. num_workers=0 plays in this process.
+
+    New networks that EvoTorch asks the problem for (a GA's first population, for instance) are sampled from a Gaussian
+    around init_center with spread init_stdev, so every algorithm starts from the same weights.
     """
 
-    def __init__(self, num_workers):
+    def __init__(self, network_config, opponents, map_paths, max_steps, num_workers, init_center, init_stdev,
+                 seed=None):
+        self.network_config = network_config
+        self.init_center = torch.as_tensor(init_center, dtype=torch.float32)
+        self.init_stdev = init_stdev
+        self.fitness = partial(evaluate_params, config=network_config, opponents=opponents, map_paths=map_paths,
+                               max_steps=max_steps)  # A partial of a module-level function, so it can go to workers
+        super().__init__("max", solution_length=ObsNetwork(**network_config).num_params(), dtype=torch.float32,
+                         seed=seed)
         # "spawn" starts each worker fresh, so no JVM state is copied from this process
-        self.pool = mp.get_context("spawn").Pool(num_workers) if num_workers > 0 else None
+        self.pool = (mp.get_context("spawn").Pool(num_workers, initializer=init_worker) if num_workers > 0
+                     else None)
 
-    def run(self, items, func):
-        states = [genome_state(genome) for genome in items]
+    def _fill(self, values):
+        """Fill values, shape (n, num_params), with n new networks' weights."""
+        values.normal_(generator=self.generator)  # The problem's seeded random generator
+        values.mul_(self.init_stdev).add_(self.init_center)
+
+    def _evaluate_batch(self, batch):
+        params = [row for row in batch.values.detach().cpu().numpy()]
         if self.pool is None:
-            return [func(state) for state in states]
-        return self.pool.map(func, states, chunksize=1)  # Results come back in the order of states
+            fitnesses = [self.fitness(p) for p in params]
+        else:
+            fitnesses = self.pool.map(self.fitness, params, chunksize=1)  # Results come back in the order of params
+        batch.set_evals(torch.tensor(fitnesses, dtype=torch.float32))
 
     def close(self):
         if self.pool is not None:
             self.pool.terminate()  # Kill the workers outright: on macOS a JVM can hang while shutting down
-
-
-def fitness_function(opponents, map_paths, max_steps):
-    """The func to give GameScheduler. A partial of a module-level function, so it can be sent to workers."""
-    return partial(evaluate_state, opponents=opponents, map_paths=map_paths, max_steps=max_steps)

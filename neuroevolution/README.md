@@ -1,12 +1,33 @@
-# neuroevolution: evolving MicroRTS agents with NEAT
+# neuroevolution: evolving MicroRTS agents with EvoTorch
 
-Evolves a network with NEvoPy and plays it against baseline agents:
+Evolves the weights of a fixed network with EvoTorch and plays it against baseline agents:
 
 ```
-(16, 16, 27) → convolution unit → (4, 4, filters) → flatten → NEAT network → 78 scores → one legal action per unit
+(8, 8, 27) → convolution unit → (4, 4, filters) → flatten → hidden layer → 78 scores → one legal action per unit
 ```
 
-NEvoPy's `FixTopNeatGenome` evolves the convolution's weights along with the NEAT network.
+EvoTorch evolves one flat vector of weights (about 5,100 with the defaults), so the network's shape never changes.
+
+## Search algorithms
+
+`--algorithm` picks one; they are listed in the `Algorithm` enum in `algorithms.py`, which also sets each one up.
+
+| `--algorithm` | Kind | What it does |
+|---|---|---|
+| `snes` (default) | distribution | Separable natural evolution strategy: one spread per weight, natural-gradient updates. |
+| `pgpe` | distribution | Policy gradients with parameter-based exploration, with the ClipUp optimiser. |
+| `cem` | distribution | Cross-entropy method: refits the Gaussian to the fittest quarter of each generation. |
+| `cmaes` | distribution | CMA-ES, separable (diagonal): a full covariance matrix is too big for thousands of weights. |
+| `ga` | population | Genetic algorithm: tournament selection, simulated binary crossover, Gaussian mutation, elitism. |
+| `cosyne` | population | Cooperative synapse neuroevolution: a GA that also shuffles single weights between networks. |
+
+Distribution-based algorithms keep a Gaussian over the weights, starting at PyTorch's initial weights with spread
+`--stdev-init`. Population-based ones keep a population of networks; their first population is sampled from that same
+Gaussian, and `--stdev-init` is also their mutation size.
+
+A generation costs `--population` networks' games, except that `ga` also scores its first population once, and
+`cosyne` scores about 1.5 times `--population` every generation. `ga` doesn't replay surviving parents' games, so with
+noisy games a lucky parent can survive on one good score.
 
 ## Quick start
 
@@ -14,45 +35,49 @@ Run from the repository root (on Linux/macOS use `.venv/bin/python`):
 
 ```
 .venv/Scripts/python -m neuroevolution.train --population 20 --generations 20
-.venv/Scripts/python -m neuroevolution.play --genome runs/<run name>/best_genome.pkl --opponent workerRushAI --games 5
+.venv/Scripts/python -m neuroevolution.play --network runs/<run name>/best_network.pt --opponent workerRushAI --games 5
 ```
 
 Each training run writes to `runs/<exp-name>__<seed>__<time>/`:
 - `args.json`, every setting the run used;
-- `history.csv`, each generation's best and average fitness, largest hidden node count and duration;
-- `best_genome.pkl`, the fittest genome seen so far, updated during the run.
+- `history.csv`, each generation's best and average fitness and duration;
+- `best_network.pt`, the fittest network seen so far, updated during the run;
+- `center_network.pt` (distribution-based algorithms only), the centre of the search distribution after the latest
+  generation. It's never scored itself, but it averages over many networks, so it's less likely than `best_network.pt`
+  to owe its fitness to luck.
 
-Opponents are `random` (the Python `RandomAgent`) or the name of a bot in `gym_microrts.microrts_ai`. The default is
-`randomBiasedAI`. Use `--no-render` with `play` to hide the game window.
+Games are on `maps/8x8/basesWorkers8x8.xml` by default, and `--maps`/`--map` must be 8x8 maps: the
+convolution reads 2x2 patches, so the map becomes a 4x4 grid. Opponents are `random` (the Python `RandomAgent`) or the name of a bot in `gym_microrts.microrts_ai`. The default is
+`randomBiasedAI`. `play` shows the game at 50 steps per second; set `--step-speed`
+to change that (lower is slower, 0 is as fast as possible), or use `--no-render` to hide the game window.
 
 ## Files
 
 | File | Contents |
 |---|---|
-| `network.py` | `ObsNeatNetwork`, `ObsNeatAgent`, `outputs_to_actions`, and saving and loading genomes. |
-| `evaluate.py` | `game_fitness`, `evaluate_state` and `GameScheduler`, which plays a generation's games in parallel. |
+| `network.py` | `ObsNetwork`, `ObsNetworkAgent`, `outputs_to_actions`, and saving and loading networks. |
+| `algorithms.py` | The `Algorithm` enum and `make_searcher`, which sets up each EvoTorch search algorithm. |
+| `evaluate.py` | `game_fitness`, `evaluate_params` and `GameProblem`, the EvoTorch problem that plays a generation's games in parallel. |
 | `train.py` | The training script. |
-| `play.py` | The script that plays a genome against a baseline agent. |
+| `play.py` | The script that plays a network against a baseline agent. |
 
 ## Fitness
 
-A genome's fitness is its mean over its games of:
+A network's fitness is its mean over its games of:
 
 ```
 result (win 1, draw 0.5, loss 0) + 0.1 · (resources gathered / 20 + units produced / 10 + opponent units lost / 10)
 ```
 
 Each of the three progress terms is capped at 1, so they add at most 0.3 and a better result always beats more
-progress. Fitness is never negative, because NEvoPy shares out offspring in proportion to it.
+progress.
 
 ## Notes and limitations
 
-- **Genomes can't be pickled.** Their nodes and connections point at each other, and at this size pickle fails with a
-  `RecursionError`. `genome.save()` and anything else that pickles a genome are affected, so `genome_state()` turns a
-  genome into plain data for saving and for sending to worker processes.
-- **Use `best_genome.pkl`, not `population.fittest()`.** After `evolve()` finishes, the population holds offspring that
-  haven't been scored.
+- **Games run in a process pool, not EvoTorch's ray actors.** Each process can host only one JVM. `GameProblem` sends
+  each worker a plain array of weights.
 - **All units share one set of scores.** The network sees the whole map once per step, so units only choose differently
   when different options are legal for them.
-- **Training is slow.** The NEAT network starts with 4992 connections and is evaluated in Python on every step.
+- **Fitness is noisy.** Against a random bot, `best_network.pt` may just have been lucky; `center_network.pt` is the
+  steadier choice.
 - **It maximises winning.** The project's target of about a 50% win rate isn't built into the fitness.
