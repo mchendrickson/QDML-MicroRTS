@@ -57,7 +57,8 @@ class Algorithm(str, Enum):
     COSYNE = "cosyne"
 
     # MAP-Elites: Multi-dimensional Archive of Phenotypic Elites. Splits the range of each diversity metric into bins,
-    # making a grid of cells. Every generation, each cell's network is mutated (Gaussian noise), the children play, and
+    # making a grid of cells. Every generation, children are bred from the cells' networks as in the GA (tournament
+    # selection, simulated binary crossover, Gaussian mutation), one per cell, the children play, and
     # each child is offered to the cell its metric scores fall in: it takes the cell if the cell is empty or it is
     # fitter than the network there. The result is the best network found for every combination of play styles.
     MAP_ELITES = "map-elites"
@@ -77,7 +78,8 @@ DESCRIPTIONS = {
     Algorithm.CMAES: "CMA-ES, separable (diagonal) since a full covariance matrix is too big for thousands of weights",
     Algorithm.GA: "genetic algorithm: tournament selection, simulated binary crossover, Gaussian mutation, elitism",
     Algorithm.COSYNE: "cooperative synapse neuroevolution: GA that also shuffles single weights between networks",
-    Algorithm.MAP_ELITES: "MAP-Elites: a grid over diversity-metric scores, keeping the fittest network in each cell",
+    Algorithm.MAP_ELITES: "MAP-Elites: a grid over diversity-metric scores, keeping the fittest network in each cell; "
+                          "children bred by GA crossover and mutation",
 }
 
 
@@ -120,10 +122,13 @@ def make_searcher(algorithm, problem, popsize, stdev_init, center, num_bins=5):
     algorithm = Algorithm(algorithm)
     if algorithm is Algorithm.MAP_ELITES:
         # re_evaluate=False, as for GA: each elite keeps the score it won its cell with, so a generation costs one game
-        # set per cell. Mutation only, as in the original MAP-Elites
+        # set per cell. Children are bred with the GA's operators: tournament-selected parents from the archive, simulated
+        # binary crossover, then Gaussian mutation
         grid = make_feature_grid(len(problem.metric_names), num_bins)
-        return MAPElites(problem, operators=[GaussianMutation(problem, stdev=stdev_init)], feature_grid=grid,
-                         re_evaluate=False)
+        return MAPElites(problem, feature_grid=grid, re_evaluate=False, operators=[
+            SimulatedBinaryCrossOver(problem, tournament_size=TOURNAMENT_SIZE, eta=8),
+            GaussianMutation(problem, stdev=stdev_init),
+        ])
     if algorithm is Algorithm.SNES:
         return SNES(problem, popsize=popsize, stdev_init=stdev_init, center_init=center)
     if algorithm is Algorithm.PGPE:
