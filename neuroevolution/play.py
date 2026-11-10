@@ -3,12 +3,15 @@
     .venv/Scripts/python -m neuroevolution.play --network runs/<run name>/best_network.pt --opponent workerRushAI
 
 Without --network, it plays the best_network.pt of the most recent training run (see RUNS_DIRS), or an untrained network
-if there are no runs.
+if there are no runs. With --record, each game is also saved as an animated GIF.
 """
 import argparse
 import glob
 import os
 import sys
+
+import numpy as np
+from PIL import Image
 
 from main import play
 from neuroevolution.evaluate import DEFAULT_MAP, DEFAULT_OPPONENT, make_opponent
@@ -18,6 +21,38 @@ PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
 # Where training runs may be: train.py writes to runs/ under whatever directory it was started from
 RUNS_DIRS = [os.path.join(PACKAGE_DIR, "runs"), os.path.join(os.path.dirname(PACKAGE_DIR), "runs"),
              os.path.join(os.getcwd(), "runs")]
+
+
+class FrameRecorder:
+    """Pass to play(recorder=...) to keep a frame of the board after every step, then save() them as a GIF."""
+    SIZE = 320  # Frames are kept at this width and height (the game renders 640x640) to limit memory and file size
+
+    def __init__(self):
+        self.frames = []
+
+    def _grab(self, client):
+        raw = np.array(client.render(True))  # The rendered game as 640x640 BGR bytes
+        b, g, r = Image.frombytes("RGB", (640, 640), raw).split()
+        frame = Image.merge("RGB", (r, g, b)).resize((self.SIZE, self.SIZE))
+        self.frames.append(frame.quantize())  # Palette images take a third of the memory
+
+    def before_step(self, client):
+        if not self.frames:  # Also keep the board before the first move
+            self._grab(client)
+
+    def after_step(self, client):
+        self._grab(client)
+
+    def save(self, path, fps):
+        self.frames[0].save(path, save_all=True, append_images=self.frames[1:], duration=round(1000 / fps), loop=0)
+
+
+def run_label(path):
+    """The training run a network file belongs to: its folder, or for a MAP-Elites elite, the folder above elites/."""
+    folder = os.path.dirname(path)
+    if os.path.basename(folder) == "elites":
+        folder = os.path.dirname(folder)
+    return os.path.basename(folder)
 
 
 def latest_best_network():
@@ -36,10 +71,13 @@ def parse_args():
                         help="\"random\" (Python RandomAgent) or a microrts_ai bot name")
     parser.add_argument("--games", type=int, default=1)
     parser.add_argument("--map", default=DEFAULT_MAP, help="An 8x8 map")
-    parser.add_argument("--max-steps", type=int, default=500, help="Step limit per game")
+    parser.add_argument("--max-steps", type=int, default=2000, help="Step limit per game")
     parser.add_argument("--no-render", dest="render", action="store_false", help="Don't show the game window")
     parser.add_argument("--step-speed", type=float, default=50.0,
                         help="When rendering, the most steps per second (lower = slower; 0 = as fast as possible)")
+    parser.add_argument("--record", nargs="?", const="recordings", default=None, metavar="DIR",
+                        help="Save each game as a GIF in DIR (default: recordings)")
+    parser.add_argument("--record-fps", type=float, default=20.0, help="Steps per second in the saved GIFs")
     return parser.parse_args()
 
 
@@ -50,19 +88,31 @@ def main():
     if network_path:
         path = os.path.abspath(network_path)
         latest = "" if args.network else ", latest run"
-        print(f"Run: {os.path.basename(os.path.dirname(path))} ({os.path.basename(path)}{latest})", flush=True)
+        print(f"Run: {run_label(path)} ({os.path.basename(path)}{latest})", flush=True)
         network = load_network(network_path)
     else:
         print("Run: none (untrained network)", flush=True)
         network = ObsNetwork()
     agent = ObsNetworkAgent(network)
+    run_name = run_label(os.path.abspath(network_path)) if network_path else "untrained"
+    if network_path and os.path.basename(os.path.dirname(os.path.abspath(network_path))) == "elites":
+        run_name += "_" + os.path.splitext(os.path.basename(network_path))[0]  # Which MAP-Elites cell
+    if args.record:
+        os.makedirs(args.record, exist_ok=True)
     results = {"wins": 0, "draws": 0, "losses": 0}
     for game in range(args.games):
+        recorder = FrameRecorder() if args.record else None
         winner = play(agent, make_opponent(args.opponent, seed=game), map_path=args.map, max_steps=args.max_steps,
-                      render=args.render, step_speed=args.step_speed, verbose=False)
-        result = "draws" if winner is None else "wins" if winner == 0 else "losses"  # The network is always player 0
+                      render=args.render, step_speed=args.step_speed, verbose=False, recorder=recorder)
+        result = "draws" if winner is None else "wins" if winner == 0 else "losses"  # The network is always player 0 (top left corner)
         results[result] += 1
-        print(f"Game {game + 1}/{args.games}: {result[:-1] if result != 'losses' else 'loss'}", flush=True)
+        outcome = result[:-1] if result != "losses" else "loss"
+        saved = ""
+        if recorder is not None:
+            gif_path = os.path.join(args.record, f"{run_name}_vs_{args.opponent}_game{game + 1}_{outcome}.gif")
+            recorder.save(gif_path, args.record_fps)
+            saved = f" (saved {gif_path})"
+        print(f"Game {game + 1}/{args.games}: {outcome}{saved}", flush=True)
     print(f"Against {args.opponent}: {results['wins']} wins, {results['draws']} draws, {results['losses']} losses")
 
 

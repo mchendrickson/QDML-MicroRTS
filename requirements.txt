@@ -16,3 +16,4 @@ ray~=1.1.0  # evotorch imports ray; newer versions want a newer numpy
 torch
 tensorboard
 pyyaml
+wandb  # Optional: neuroevolution.train --wandb

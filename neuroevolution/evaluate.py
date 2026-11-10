@@ -8,7 +8,8 @@ from evotorch import Problem
 from gym_microrts import microrts_ai
 
 from agents import RandomAgent
-from diversity import GameRecorder
+from diversity import GameRecorder, Metric
+from diversity import example_metrics
 from diversity.example_metrics import get_all_units, resources_generated
 from main import play
 from neuroevolution.network import ObsNetwork, ObsNetworkAgent, network_from_params
@@ -35,6 +36,19 @@ def make_opponent(name, seed=0):
     return bot
 
 
+def all_metric_names():
+    """Names of every Metric subclass defined in diversity.example_metrics, in the order they're defined there."""
+    return [name for name, cls in vars(example_metrics).items()
+            if isinstance(cls, type) and issubclass(cls, Metric) and cls.__module__ == example_metrics.__name__]
+
+
+def make_metric(name):
+    """The metric called name: a Metric subclass in diversity.example_metrics, e.g. "HeavyVsLight"."""
+    if name not in all_metric_names():
+        raise ValueError(f"Unknown metric {name!r}: expected one of {', '.join(all_metric_names())}.")
+    return getattr(example_metrics, name)()
+
+
 def opponent_units_lost(trajectory):
     """How many of the opponent's units died: the sum of step-to-step decreases in how many it has."""
     counts = trajectory.obs[..., OPPONENT_OWNER_PLANE].sum(axis=(1, 2)).astype(np.int64)  # (T,) opponent units per step
@@ -54,18 +68,27 @@ def game_fitness(trajectory):
     return result + PROGRESS_WEIGHT * progress
 
 
-def evaluate_params(params, config, opponents, map_paths, max_steps, opponent_weights=None):
+def evaluate_params(params, config, opponents, map_paths, max_steps, opponent_weights=None, metric_names=()):
     """Fitness of the network with this config and weights: its game_fitness over every (map, opponent) pair, averaged
-    over maps and weighted over opponents by opponent_weights (one per opponent; None = equal weights)."""
+    over maps and weighted over opponents by opponent_weights (one per opponent; None = equal weights).
+
+    With metric_names, returns (fitness, features) instead: features holds one score in [-1, 1] per metric, each the
+    metric's score_games over all of the network's games.
+    """
     agent = ObsNetworkAgent(network_from_params(config, params))
     fitnesses = np.zeros((len(map_paths), len(opponents)))
+    trajectories = []  # The network's side of every game
     for i, map_path in enumerate(map_paths):
         for j, name in enumerate(opponents):
             recorder = GameRecorder()
             winner = play(agent, make_opponent(name), map_path=map_path, max_steps=max_steps, render=False,
                           verbose=False, recorder=recorder)
-            fitnesses[i, j] = game_fitness(recorder.trajectories(winner)[0])
-    return float(np.average(fitnesses.mean(axis=0), weights=opponent_weights))
+            trajectories.append(recorder.trajectories(winner)[0])
+            fitnesses[i, j] = game_fitness(trajectories[-1])
+    fitness = float(np.average(fitnesses.mean(axis=0), weights=opponent_weights))
+    if not metric_names:
+        return fitness
+    return fitness, [make_metric(name).score_games(trajectories) for name in metric_names]
 
 
 def init_worker():
@@ -81,17 +104,22 @@ class GameProblem(Problem):
 
     New networks that EvoTorch asks the problem for (a GA's first population, for instance) are sampled from a Gaussian
     around init_center with spread init_stdev, so every algorithm starts from the same weights.
+
+    metric_names: diversity metrics (in diversity.example_metrics) to score each network with as well, for MAP-Elites.
+                  Their scores go in each solution's eval data, after the fitness, in this order.
     """
 
     def __init__(self, network_config, opponents, map_paths, max_steps, num_workers, init_center, init_stdev,
-                 seed=None, opponent_weights=None):
+                 seed=None, opponent_weights=None, metric_names=()):
         self.network_config = network_config
         self.init_center = torch.as_tensor(init_center, dtype=torch.float32)
         self.init_stdev = init_stdev
         self.fitness = partial(evaluate_params, config=network_config, opponents=opponents, map_paths=map_paths,
-                               max_steps=max_steps, opponent_weights=opponent_weights)  # Module-level, so it can go to workers
+                               max_steps=max_steps, opponent_weights=opponent_weights,
+                               metric_names=tuple(metric_names))  # Module-level, so it can go to workers
+        self.metric_names = list(metric_names)
         super().__init__("max", solution_length=ObsNetwork(**network_config).num_params(), dtype=torch.float32,
-                         seed=seed)
+                         seed=seed, eval_data_length=len(self.metric_names))
         # "spawn" starts each worker fresh, so no JVM state is copied from this process
         self.pool = (mp.get_context("spawn").Pool(num_workers, initializer=init_worker) if num_workers > 0
                      else None)
@@ -107,7 +135,12 @@ class GameProblem(Problem):
             fitnesses = [self.fitness(p) for p in params]
         else:
             fitnesses = self.pool.map(self.fitness, params, chunksize=1)  # Results come back in the order of params
-        batch.set_evals(torch.tensor(fitnesses, dtype=torch.float32))
+        if not self.metric_names:
+            batch.set_evals(torch.tensor(fitnesses, dtype=torch.float32))
+            return
+        fitnesses, features = zip(*fitnesses)
+        batch.set_evals(torch.tensor(fitnesses, dtype=torch.float32),
+                        torch.tensor(features, dtype=torch.float32).reshape(len(params), -1))
 
     def close(self):
         if self.pool is not None:

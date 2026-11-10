@@ -21,6 +21,7 @@ with the defaults), so the network's shape never changes.
 | `cmaes` | distribution | CMA-ES, separable (diagonal): a full covariance matrix is too big for thousands of weights. |
 | `ga` | population | Genetic algorithm: tournament selection, simulated binary crossover, Gaussian mutation, elitism. |
 | `cosyne` | population | Cooperative synapse neuroevolution: a GA that also shuffles single weights between networks. |
+| `map-elites` | quality-diversity | MAP-Elites: a grid over diversity-metric scores, keeping the fittest network in each cell. |
 
 Distribution-based algorithms keep a Gaussian over the weights, starting at PyTorch's initial weights with spread
 `--stdev-init`. Population-based ones keep a population of networks; their first population is sampled from that same
@@ -29,6 +30,29 @@ Gaussian, and `--stdev-init` is also their mutation size.
 A generation costs `--population` networks' games, except that `ga` also scores its first population once, and
 `cosyne` scores about 1.5 times `--population` every generation. `ga` doesn't replay surviving parents' games, so with
 noisy games a lucky parent can survive on one good score.
+
+### MAP-Elites
+
+`map-elites` searches for networks that play in different styles instead of one best network. Each `--metrics` entry
+(the name of a `Metric` class in `diversity/example_metrics.py`; leave `--metrics` out, or give it no names, to use
+every metric defined there) is an axis of a grid, its [-1, 1] range split into `--bins` equal bins (default 5), so the
+grid has `bins ** metrics` cells. A network's metric scores come from all of its games, and pick its cell; its fitness
+(the same as the other algorithms') decides whether it takes the cell from the network there. Every generation, each
+cell's network is mutated with Gaussian noise of size `--stdev-init` and the children are scored, so a generation costs
+one network's games per cell (twice that in generation 1, which also scores the starting networks), and `--population`
+is ignored. Like `ga`, elites keep the score they won their cell with.
+
+```
+.venv/Scripts/python -m neuroevolution.train --algorithm map-elites --metrics HeavyVsLight WorkersVsCombatants --bins 5
+.venv/Scripts/python -m neuroevolution.play --network runs/<run name>/elites/cell_2_0.pt
+```
+
+Besides `best_network.pt` (the fittest elite), the run folder gets `elites/cell_<bin of each metric>.pt`, one network per
+filled cell (bin 0 is the one nearest -1), and `archive.csv`, listing each filled cell's bins, metric scores and
+fitness. `history.csv` also records how many cells are filled and the QD score, the sum of the elites' fitness.
+
+Early networks rarely build anything, and most metrics score 0 when there's nothing to count, so expect the cells
+around 0 to fill first.
 
 ## Quick start
 
@@ -47,10 +71,16 @@ Each training run writes to `runs/<exp-name>__<seed>__<time>/`:
   generation. It's never scored itself, but it averages over many networks, so it's less likely than `best_network.pt`
   to owe its fitness to luck.
 
+Add `--wandb` to also log each generation's fitness to Weights & Biases (project `--wandb-project`, default
+`qdml-microrts-neuroevolution`; run `wandb login` once first). The run is named after its folder, its config is every
+setting, and the networks and `history.csv` are uploaded when training ends or stops.
+
 Games are on `maps/8x8/basesWorkers8x8.xml` by default, and `--maps`/`--map` must be 8x8 maps: the
 convolution reads 2x2 patches, so the map becomes a 4x4 grid. Opponents are `random` (the Python `RandomAgent`) or the name of a bot in `gym_microrts.microrts_ai`. The default is
 `randomBiasedAI`. `play` shows the game at 50 steps per second; set `--step-speed`
 to change that (lower is slower, 0 is as fast as possible), or use `--no-render` to hide the game window.
+Add `--record` to save each game as an animated GIF in `recordings/` (or `--record <dir>`), played back at
+`--record-fps` steps per second (default 20).
 
 ## Files
 
