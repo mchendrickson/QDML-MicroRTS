@@ -17,18 +17,18 @@ is evaluated and offered to the archive, so training the generator *is* the MAP-
 Run from the repository root:
 
 ```
-.venv/bin/python -m pcgrl.train --num-envs 4 --total-timesteps 50000
+.venv/bin/python -m pcgrl.train --num-envs 4 --total-evaluations 5000
 .venv/bin/tensorboard --logdir runs
 ```
 
 To log to [Weights & Biases](https://wandb.ai) instead, run `.venv/bin/wandb login` once, then add
-`--logger wandb` (and optionally `--wandb-project`, `--wandb-entity`). The run's settings become the wandb config,
+`--logger wandb` (and optionally `--wandb-project`, default `pcgrl`, and `--wandb-entity`). The run's settings become the wandb config, the run is tagged with its representation,
 and `archive_by_evals/` metrics are plotted against `evaluations`.
 
 Smoke test (about 15 s):
 
 ```
-.venv/bin/python -m pcgrl.train --max-edits 16 --total-timesteps 512 --random-init 8
+.venv/bin/python -m pcgrl.train --max-edits 16 --total-evaluations 40 --random-init 8
 ```
 
 Settings can also come from a YAML file. `pcgrl/configs/default.yaml` lists every setting with its default; copy
@@ -39,14 +39,15 @@ an error:
 .venv/bin/python -m pcgrl.train --config pcgrl/configs/default.yaml --seed 2
 ```
 
-For experiments, give the run an evaluation budget instead of a number of edit steps, so different methods and
-seeds play the same number of games:
+A run stops after an evaluation budget (`--total-evaluations`, default 5000) rather than a number of edit steps, so
+different methods and seeds play the same number of games. A generator that learns shorter episodes would otherwise
+get more evaluations from the same edit steps. To stop after edit steps instead:
 
 ```
-.venv/bin/python -m pcgrl.train --total-evaluations 5000 --seed 1
+.venv/bin/python -m pcgrl.train --total-evaluations none --total-timesteps 50000
 ```
 
-Each run writes to `runs/<exp-name>__<seed>__<time>/`:
+Each run writes to `runs/<exp-name>__<representation>__<seed>__<time>/`:
 - TensorBoard logs, or with `--logger wandb` the local wandb files (`wandb/`);
 - `args.json`, every setting the run used;
 - `evaluations.pkl`, every evaluated structure with its `EvalResult`, in order. `Archive.from_evaluations` rebuilds
@@ -123,7 +124,7 @@ Outside this folder:
 ## Adding a representation
 
 Write a new `Representation` subclass in its own file (e.g. `pcgrl/decision_tree.py`) and
-select it with `--representation module:Class`:
+select it with `--representation module:Class` (or add it to `REPRESENTATIONS` in `train.py` to give it a short name):
 
 ```
 .venv/bin/python -m pcgrl.train --representation pcgrl.decision_tree:DecisionTreeRepresentation --exp-name tree
@@ -149,7 +150,7 @@ features or Intent fields belong in `agents/controller_agent.py` and are shared 
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--representation` | `pcgrl.fsm:FSMRepresentation` | What to build. |
+| `--representation` | `fsm` | What to build: `fsm`, `utility`, or `module:Class`. |
 | `--maps` | `basesWorkers8x8` and variants B–J | Maps every structure plays (10 maps × 1 opponent = 10 games). Variant A is left out because it is identical to `basesWorkers8x8`. |
 | `--opponents` | `lightRushAI` | `microrts_ai` bots to play against. |
 | `--reps`, `--max-steps` | 1, 1000 | Games per (map, opponent), and the step limit per game. |
@@ -157,8 +158,8 @@ features or Intent fields belong in `agents/controller_agent.py` and are shared 
 | `--target-win-rate` | none | Make fitness peak at this win rate instead of the maximum (only with `--min-win-rate none`). |
 | `--bins`, `--random-init`, `--max-edits` | 5, 20, 32 | Bins per descriptor (odd; see below), random seeds, and edits per episode. |
 | `--num-envs`, `--num-workers` | 4, CPU cores | Parallel generator episodes, and processes playing games (each game is a separate task; 0 = play in the main process). |
-| `--total-evaluations`, `--snapshots` | none, 10 | Stop after this many structures have been evaluated (seeds included; replaces `--total-timesteps`), and how many archive snapshots to save over that budget. |
-| `--total-timesteps`, `--num-steps` | 50000, 2·max-edits | Total edit steps and the rollout length. |
+| `--total-evaluations`, `--snapshots` | 5000, 10 | Stop after this many structures have been evaluated (seeds included; `none` = use `--total-timesteps`), and how many archive snapshots to save over that budget. |
+| `--total-timesteps`, `--num-steps` | 50000, 2·max-edits | Total edit steps (only with `--total-evaluations none`) and the rollout length. |
 
 `python -m pcgrl.train --help` lists the full set, including the PPO hyperparameters.
 

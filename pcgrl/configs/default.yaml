@@ -13,7 +13,7 @@ torch_deterministic: true
 cuda: true                    # Use the GPU if one is available
 runs_dir: runs                # Where run folders are written
 logger: tensorboard           # Where metrics are logged: tensorboard or wandb
-wandb_project: qdml-microrts  # wandb project (with logger: wandb)
+wandb_project: pcgrl          # wandb project (with logger: wandb)
 wandb_entity: null            # wandb team or user (null = your default entity)
 representation: pcgrl.fsm:FSMRepresentation  # Representation subclass to build controllers with, as module:Class
 
@@ -43,10 +43,10 @@ bins: 5                       # Archive bins per descriptor; odd, so bin centres
 random_init: 20               # Random structures to seed the archive with (R_M)
 max_edits: 32                 # Edit actions allowed per episode
 
-# Run length: set total_evaluations to compare methods and seeds on the same budget of games
-total_evaluations: null       # Stop after this many structures are evaluated, seeds included (replaces total_timesteps)
+# Run length: total_evaluations gives methods and seeds the same budget of games
+total_evaluations: 5000       # Stop after this many structures are evaluated, seeds included (null = use total_timesteps)
 snapshots: 10                 # With total_evaluations: archive snapshots saved, evenly spaced over the budget
-total_timesteps: 50000        # Total edit steps over all envs (ignored with total_evaluations)
+total_timesteps: 50000        # Total edit steps over all envs (only with total_evaluations: null)
 
 # PPO (CleanRL defaults unless noted)
 learning_rate: 0.00025

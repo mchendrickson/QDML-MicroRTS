@@ -5,6 +5,7 @@ Run from the repository root:
     .venv/bin/python -m pcgrl.train --config pcgrl/configs/default.yaml
     .venv/bin/tensorboard --logdir runs
     .venv/bin/python -m pcgrl.train --config pcgrl/configs/default.yaml --logger wandb   # log to Weights & Biases
+    .venv/bin/python -m pcgrl.train --representation utility   # build utility systems instead of FSMs
 
 Writes TensorBoard or wandb logs, the settings (args.json), the generator (generator.pt), the archive (archive.pkl) and every
 evaluated structure (evaluations.pkl) to runs/<run name>/.
@@ -31,10 +32,21 @@ from pcgrl.evaluate import DEFAULT_MAPS, EvaluatorPool
 from pcgrl.generator import Generator
 from pcgrl.pcgrl_env import ControllerGenVecEnv
 
+# The built-in representations, by short --representation name
+REPRESENTATIONS = {
+    "fsm": "pcgrl.fsm:FSMRepresentation",
+    "utility": "pcgrl.utility:UtilityRepresentation",
+}
+
 
 def optional_float(value):
     """A float, or None for "none"/"null" (to turn an option off from the command line)."""
     return None if value.lower() in ("none", "null") else float(value)
+
+
+def optional_int(value):
+    """An int, or None for "none"/"null"."""
+    return None if value.lower() in ("none", "null") else int(value)
 
 
 def parse_args():
@@ -49,10 +61,11 @@ def parse_args():
     parser.add_argument("--runs-dir", default="runs", help="Where run folders are written")
     parser.add_argument("--logger", choices=["tensorboard", "wandb"], default="tensorboard",
                         help="Where metrics are logged")
-    parser.add_argument("--wandb-project", default="qdml-microrts", help="wandb project (with --logger wandb)")
+    parser.add_argument("--wandb-project", default="pcgrl", help="wandb project (with --logger wandb)")
     parser.add_argument("--wandb-entity", default=None, help="wandb team or user (default: your default entity)")
-    parser.add_argument("--representation", default="pcgrl.fsm:FSMRepresentation",
-                        help="Representation subclass to build controllers with, as module:Class")
+    parser.add_argument("--representation", default="fsm",
+                        help=f"Representation to build controllers with: {', '.join(REPRESENTATIONS)}, or a "
+                             "Representation subclass as module:Class")
 
     # Evaluation (EvaluateIndividual)
     parser.add_argument("--num-workers", type=int, default=None,
@@ -78,16 +91,16 @@ def parse_args():
     parser.add_argument("--max-edits", type=int, default=32, help="Edit actions allowed per episode")
 
     # Run length
-    parser.add_argument("--total-evaluations", type=int, default=None,
-                        help="Stop after this many structures have been evaluated, seeds included (replaces "
-                             "--total-timesteps). Use it to compare methods on the same budget of games")
+    parser.add_argument("--total-evaluations", type=optional_int, default=5000,
+                        help="Stop after this many structures have been evaluated, seeds included, so methods and "
+                             "seeds are compared on the same budget of games (none = stop after --total-timesteps)")
     parser.add_argument("--snapshots", type=int, default=10,
                         help="With --total-evaluations: save the archive this many times, evenly spaced over the "
                              "budget")
 
     # PPO (CleanRL defaults unless noted)
     parser.add_argument("--total-timesteps", type=int, default=50_000,
-                        help="Total edit steps, over all envs (ignored with --total-evaluations)")
+                        help="Total edit steps, over all envs (only with --total-evaluations none)")
     parser.add_argument("--learning-rate", type=float, default=2.5e-4)
     parser.add_argument("--num-envs", type=int, default=4, help="Genomes generated side by side")
     parser.add_argument("--num-steps", type=int, default=None,
@@ -123,6 +136,15 @@ def parse_args():
         parser.error("--bins must be odd and at least 3")
     if args.num_workers is None:
         args.num_workers = os.cpu_count()
+    # generator names the representation in the run name and wandb tags
+    paths = {path: name for name, path in REPRESENTATIONS.items()}
+    if args.representation in REPRESENTATIONS:
+        args.generator = args.representation
+        args.representation = REPRESENTATIONS[args.generator]
+    elif ":" in args.representation:
+        args.generator = paths.get(args.representation, args.representation.rpartition(":")[2])
+    else:
+        parser.error(f"--representation must be one of {', '.join(REPRESENTATIONS)} or module:Class")
     return args
 
 
@@ -140,7 +162,7 @@ class WandbWriter:
         import wandb
         self.wandb = wandb
         wandb.init(project=args.wandb_project, entity=args.wandb_entity, name=run_name, dir=run_dir,
-                   config=vars(args))
+                   config=vars(args), tags=[args.generator])
         wandb.define_metric("global_step")
         wandb.define_metric("evaluations")
         wandb.define_metric("archive_by_evals/*", step_metric="evaluations")
@@ -176,7 +198,7 @@ def log_archive(writer, archive, global_step, evaluations):
 
 def main():
     args = parse_args()
-    run_name = f"{args.exp_name}__{args.seed}__{int(time.time())}"
+    run_name = f"{args.exp_name}__{args.generator}__{args.seed}__{int(time.time())}"
     run_dir = os.path.join(args.runs_dir, run_name)
     writer = make_writer(args, run_name, run_dir)
     writer.add_text("hyperparameters",
