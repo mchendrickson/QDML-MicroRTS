@@ -60,7 +60,7 @@ class ObsNetwork(nn.Module):
 
     def set_params(self, params):
         """Set all the weights from an array made by get_params() (or evolved from one). Returns self."""
-        vector_to_parameters(torch.as_tensor(np.asarray(params, dtype=np.float32)), self.parameters())
+        vector_to_parameters(torch.from_numpy(np.array(params, dtype=np.float32, copy=True)), self.parameters())
         return self
 
 
