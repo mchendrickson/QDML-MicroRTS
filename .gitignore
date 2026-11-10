@@ -4,3 +4,4 @@ __pycache__/
 .idea/
 runs/recordings/
 /neuroevolution/recordings
+/neuroevolution/runs
