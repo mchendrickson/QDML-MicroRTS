@@ -2,6 +2,8 @@
 
     .venv/Scripts/python -m neuroevolution.play --network runs/<run name>/best_network.pt --opponent workerRushAI
 
+Without --opponent, it plays each of DEFAULT_OPPONENTS in turn (--games games against each).
+
 Without --network, it plays the best_network.pt of the most recent training run (see RUNS_DIRS), or an untrained network
 if there are no runs. With --record, each game is also saved as an animated GIF.
 """
@@ -14,8 +16,10 @@ import numpy as np
 from PIL import Image
 
 from main import play
-from neuroevolution.evaluate import DEFAULT_MAP, DEFAULT_OPPONENT, make_opponent
+from neuroevolution.evaluate import DEFAULT_MAP, make_opponent
 from neuroevolution.network import ObsNetwork, ObsNetworkAgent, load_network
+
+DEFAULT_OPPONENTS = ["lightRushAI", "POHeavyRush", "POWorkerRush", "PORangedRush"]
 
 PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
 # Where training runs may be: train.py writes to runs/ under whatever directory it was started from
@@ -67,9 +71,10 @@ def parse_args():
     parser.add_argument("--network", default=None,
                         help="best_network.pt or center_network.pt from a training run "
                              "(default: the latest run's best_network.pt, or untrained if there are no runs)")
-    parser.add_argument("--opponent", default=DEFAULT_OPPONENT,
-                        help="\"random\" (Python RandomAgent) or a microrts_ai bot name")
-    parser.add_argument("--games", type=int, default=1)
+    parser.add_argument("--opponent", nargs="+", default=DEFAULT_OPPONENTS,
+                        help="One or more of \"random\" (Python RandomAgent) or a microrts_ai bot name "
+                             f"(default: {' '.join(DEFAULT_OPPONENTS)})")
+    parser.add_argument("--games", type=int, default=1, help="Games against each opponent")
     parser.add_argument("--map", default=DEFAULT_MAP, help="An 8x8 map")
     parser.add_argument("--max-steps", type=int, default=2000, help="Step limit per game")
     parser.add_argument("--no-render", dest="render", action="store_false", help="Don't show the game window")
@@ -83,7 +88,8 @@ def parse_args():
 
 def main():
     args = parse_args()
-    make_opponent(args.opponent)  # Stop on a misspelled opponent before loading anything else
+    for name in args.opponent:
+        make_opponent(name)  # Stop on a misspelled opponent before loading anything else
     network_path = args.network or latest_best_network()
     if network_path:
         path = os.path.abspath(network_path)
@@ -99,21 +105,28 @@ def main():
         run_name += "_" + os.path.splitext(os.path.basename(network_path))[0]  # Which MAP-Elites cell
     if args.record:
         os.makedirs(args.record, exist_ok=True)
+    for opponent in args.opponent:
+        play_opponent(agent, opponent, args, run_name)
+
+
+def play_opponent(agent, opponent, args, run_name):
+    """Play args.games games against opponent, printing each result and then the record."""
     results = {"wins": 0, "draws": 0, "losses": 0}
     for game in range(args.games):
         recorder = FrameRecorder() if args.record else None
-        winner = play(agent, make_opponent(args.opponent, seed=game), map_path=args.map, max_steps=args.max_steps,
+        winner = play(agent, make_opponent(opponent, seed=game), map_path=args.map, max_steps=args.max_steps,
                       render=args.render, step_speed=args.step_speed, verbose=False, recorder=recorder)
         result = "draws" if winner is None else "wins" if winner == 0 else "losses"  # The network is always player 0 (top left corner)
         results[result] += 1
         outcome = result[:-1] if result != "losses" else "loss"
         saved = ""
         if recorder is not None:
-            gif_path = os.path.join(args.record, f"{run_name}_vs_{args.opponent}_game{game + 1}_{outcome}.gif")
+            gif_path = os.path.join(args.record, f"{run_name}_vs_{opponent}_game{game + 1}_{outcome}.gif")
             recorder.save(gif_path, args.record_fps)
             saved = f" (saved {gif_path})"
-        print(f"Game {game + 1}/{args.games}: {outcome}{saved}", flush=True)
-    print(f"Against {args.opponent}: {results['wins']} wins, {results['draws']} draws, {results['losses']} losses")
+        print(f"{opponent} game {game + 1}/{args.games}: {outcome}{saved}", flush=True)
+    print(f"Against {opponent}: {results['wins']} wins, {results['draws']} draws, {results['losses']} losses",
+          flush=True)
 
 
 if __name__ == "__main__":
