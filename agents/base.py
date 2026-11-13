@@ -18,11 +18,10 @@ ACTION_SPLITS = np.cumsum([6, 4, 4, 4, 4, 7, 49])[:-1]
 
 class Agent(ABC):
     """
-    Base class for Python agents. main.play() calls act(obs, mask) once per game step.
+    Base class for Python agents. Game._choose_actions() calls act(obs, mask) once per game step.
 
     To make a new agent, subclass this and implement act(). It can't be instantiated until act() exists.
     """
-
 
     @staticmethod
     def split_mask(cell_mask):
@@ -33,6 +32,8 @@ class Agent(ABC):
     def is_py(player):
         """
         Return True if the given player is a Python agent (subclass of Agent), rather than a Java bot.
+        
+        Note that this will (by design) return true for a Java bot wrapped in JavaBotAgent.
         """
         return isinstance(player, Agent)
     

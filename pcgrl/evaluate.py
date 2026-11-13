@@ -7,9 +7,9 @@ import numpy as np
 from gym_microrts import microrts_ai
 
 from agents import ControllerAgent
-from diversity import GameRecorder
+from recorder import GameRecorder
 from diversity.example_metrics import EarlyEconomyVsLateEconomy, HeavyVsLight, RangedVsMelee, WorkersVsCombatants
-from main import play
+from game import Game, GameConfig
 
 # Games against a bot are deterministic, so different maps (not reps) give different games: 10 maps = 10 games
 # Variant A is skipped: it is identical to basesWorkers8x8.xml
@@ -52,13 +52,22 @@ class Evaluator:
         return [(map_path, opponent) for map_path in self.map_paths for opponent in self.opponents
                 for _ in range(self.reps)]
 
-    def play_game(self, structure, game):
+    def play_game(self, structure, game_index):
         """Play one of self.games and return the controller's Trajectory (it is player 0)."""
-        map_path, opponent = self.games[game]
+
+        map_path, opponent = self.games[game_index]
         agent = ControllerAgent(self.representation.decode(structure), horizon=self.max_steps)
+        
+        config = GameConfig(
+            max_steps=self.max_steps,
+            render=False,
+            verbose=False,
+        )
+        
+        game = Game(agent, opponent, map_path, config)
         recorder = GameRecorder()
-        winner = play(agent, opponent, map_path=map_path, max_steps=self.max_steps, render=False, verbose=False,
-                      recorder=recorder)
+        winner = game.play(recorder=recorder)
+        
         return recorder.trajectories(winner)[0]
 
     def summarize(self, trajectories):

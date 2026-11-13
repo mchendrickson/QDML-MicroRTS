@@ -1,5 +1,8 @@
-"""Wraps a Java bot as a Python agent, so it can play player 0 against a Python agent (the env only seats Java
-bots as player 1). main.play() does the wrapping automatically."""
+"""
+Wraps a Java bot as a Python agent, so it can play player 0 against a Python agent (the env only seats Java
+bots as player 1). Game._init_agents() does the wrapping automatically.
+"""
+
 import numpy as np  # Array maths for building the action
 
 from agents.base import Agent  # The abstract base class every agent inherits from
@@ -10,6 +13,9 @@ class JavaBotAgent(Agent):
     """Each step, asks the Java bot what to do and passes its actions on through the env."""
 
     def __init__(self, bot, client, utt, player):
+        # TODO: This class should be refactored to implement bind(), so it is consistent with other
+        # Agent subclasses. This class' init method currently does what it should do in bind().
+
         self.ai = bot(utt)  # The Java AI, built the same way the env builds its own bots
         self.client = client  # Java game client, to read the current game state from
         self.player = player  # Which player the bot controls
