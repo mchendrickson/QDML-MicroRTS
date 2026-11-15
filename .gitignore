@@ -5,3 +5,5 @@ __pycache__/
 runs/recordings/
 /neuroevolution/recordings
 /neuroevolution/runs
+/presentation/slides
+/presentation/media
