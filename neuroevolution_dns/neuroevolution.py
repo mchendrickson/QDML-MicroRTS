@@ -1,12 +1,18 @@
+from evotorch import operators
 import torch
 import numpy as np
 from conv_lstm import ConvLSTMCell
 from evotorch.neuroevolution import NEProblem
+from evotorch.algorithms import SearchAlgorithm
+from evotorch.algorithms.searchalgorithm import SinglePopulationAlgorithmMixin
+from evotorch.algorithms.ga import ExtendedPopulationMixin
 
 from agents.base import Agent
 from microrts_java import game_state
+from diversity.win_loss import WinLoss
 from game import Game, GameConfig
 from gym_microrts import microrts_ai
+from diversity.evaluator import DiversityEvaluator
 
 
 
@@ -119,7 +125,7 @@ class ConvLSTMAgent(Agent):
 
 
 
-# (probably) Final architecture:
+# (slightly out of date) Final architecture:
 # IN: [action_mask: (h * w, 78)?]  (h, w, 29),   [H_t-1, C_t-1: (h/2, w/2, 16)]
 #            |                       ↓                      |
 #            |                  Conv2d 3x3                  |
@@ -230,11 +236,22 @@ class ConvLSTMPolicy(torch.nn.Module):
 class ConvLSTMProblem(NEProblem):
     def __init__(
         self,
-        map_path="maps/8x8/basesWorkers8x8.xml",
+        map_path="maps/8x8/basesWorkers8x8Obstacle.xml",
         max_steps=200,
+        opponent=microrts_ai.lightRushAI,
+        evaluator: DiversityEvaluator = None,
     ):
         self.map_path = map_path
         self.max_steps = max_steps
+        self.opponent = opponent
+        self.evaluator = evaluator
+        if self.evaluator is None:
+            metrics = GameConfig(
+                render=False,
+                verbose=False,
+                max_steps=max_steps,
+            ).metrics
+            self.evaluator = DiversityEvaluator(metrics, num_games=1)
 
         super().__init__(
             objective_sense="max",
@@ -245,6 +262,7 @@ class ConvLSTMProblem(NEProblem):
             },
             network_eval_func=self.evaluate_network,
             initial_bounds=(-0.1, 0.1),
+            eval_data_length=max(0, len(self.evaluator.metrics) - 1),
             device="cpu",
         )
 
@@ -253,7 +271,7 @@ class ConvLSTMProblem(NEProblem):
 
         game = Game(
             agent,
-            microrts_ai.lightRushAI,
+            self.opponent,
             self.map_path,
             GameConfig(
                 render=False,
@@ -261,16 +279,219 @@ class ConvLSTMProblem(NEProblem):
                 max_steps=self.max_steps,
             ),
         )
-
-        winner = game.play()
-
-        fitness = (
-            1.0 if winner == 0
-            # else 0.5 if winner is None
-            else 0.0
+        score = self.evaluator.evaluate(game)[0]
+        
+        fitness = score[-1] # NOTE: Assuming the last score is win/loss, first scores are diversity metrics
+        behavior_descriptor = score[:-1] # NOTE: Assuming the first scores are diversity metrics, last score is win/loss
+        
+        eval_result = torch.tensor(
+            [fitness, *behavior_descriptor],
+            dtype=torch.float32,
         )
+        return eval_result
+    
+    
+class DominatedNoveltySearch(
+    SearchAlgorithm,
+    SinglePopulationAlgorithmMixin,
+    ExtendedPopulationMixin
+):
 
-        return torch.tensor(fitness, dtype=torch.float32)
+    def __init__(
+        self,
+        problem,
+        operators,
+        popsize=10,
+        k=5,
+        archive_threshold=0.1,
+        max_archive_size=10000,
+        **kwargs,
+    ):
+        if popsize < 1:
+            raise ValueError("popsize must be positive")
+        if k < 1:
+            raise ValueError("k must be positive")
+        if archive_threshold < 0:
+            raise ValueError("archive_threshold must be non-negative")
+        if max_archive_size < 1:
+            raise ValueError("max_archive_size must be positive")
+
+        SearchAlgorithm.__init__(self, problem, **kwargs)
+        SinglePopulationAlgorithmMixin.__init__(self)
+        ExtendedPopulationMixin.__init__(self,
+            operators=operators,
+            re_evaluate=True,
+        )
+        self.popsize = popsize
+        self._population = problem.generate_batch(popsize)
+        descriptor_dim = problem.eval_data_length
+        if descriptor_dim < 1:
+            raise ValueError(
+                "DNS requires problem.eval_data_length to contain the behavior "
+                "descriptor length"
+            )
+        self.desc_archive = torch.empty(
+            (0, descriptor_dim),
+            dtype=problem.eval_dtype,
+            device=problem.device,
+        )
+        self.fitness_archive = torch.empty(
+            (0,),
+            dtype=problem.eval_dtype,
+            device=problem.device,
+        )
+        self.k = k
+        self.archive_threshold = float(archive_threshold)
+        self.max_archive_size = int(max_archive_size)
+
+    @property
+    def population(self):
+        return self._population
+        
+    def _step(self):
+        extended_pop = self._make_extended_population()
+        
+        fitness = extended_pop.evals[:, 0].as_subclass(torch.Tensor)
+        descriptors = extended_pop.evals[:, 1:].as_subclass(torch.Tensor)
+        
+        novelty_scores = self._compute_novelty(descriptors)
+        
+        ranks = self._compute_dominated_ranks(fitness, novelty_scores)
+        
+        selected_indices = self._select_survivors(
+            ranks,
+            fitness,
+            novelty_scores,
+        )
+        self._population = extended_pop[selected_indices]
+        
+        self.update_archive(descriptors, fitness)
+        
+    def _compute_novelty(self, descriptors: torch.Tensor) -> torch.Tensor:
+        """Return mean distance to each candidate's nearest behavior neighbors."""
+        if descriptors.ndim != 2:
+            raise ValueError("descriptors must have shape (population, descriptor_dim)")
+        descriptors = descriptors.as_subclass(torch.Tensor)
+
+        archive_size = self.desc_archive.shape[0]
+        reference = torch.cat((self.desc_archive, descriptors), dim=0)
+        distances = torch.cdist(descriptors, reference)
+
+        # The final part of reference is the current population. Exclude each
+        # candidate's distance to itself from its neighborhood.
+        current_indices = torch.arange(
+            descriptors.shape[0],
+            device=descriptors.device,
+        )
+        distances[
+            current_indices,
+            archive_size + current_indices,
+        ] = torch.inf
+
+        available_neighbors = reference.shape[0] - 1
+        if available_neighbors < 1:
+            return torch.zeros(
+                descriptors.shape[0],
+                dtype=descriptors.dtype,
+                device=descriptors.device,
+            )
+
+        neighbor_count = min(self.k, available_neighbors)
+        return distances.topk(neighbor_count, largest=False).values.mean(dim=1)
     
     
+    def _compute_dominated_ranks(
+        self,
+        fitness: torch.Tensor,
+        novelty_scores: torch.Tensor,
+    ) -> torch.Tensor:
+        """Count how many candidates dominate each candidate."""
+        if fitness.ndim != 1 or novelty_scores.ndim != 1:
+            raise ValueError("fitness and novelty_scores must be one-dimensional")
+        if fitness.shape != novelty_scores.shape:
+            raise ValueError("fitness and novelty_scores must have matching shapes")
+
+        at_least_as_good = (
+            (fitness[:, None] >= fitness[None, :])
+            & (novelty_scores[:, None] >= novelty_scores[None, :])
+        )
+        strictly_better = (
+            (fitness[:, None] > fitness[None, :])
+            | (novelty_scores[:, None] > novelty_scores[None, :])
+        )
+        dominates = at_least_as_good & strictly_better
+        return dominates.sum(dim=0)
     
+    def _select_survivors(
+        self,
+        ranks: torch.Tensor,
+        fitness: torch.Tensor,
+        novelty_scores: torch.Tensor,
+        count=None,
+    ) -> torch.Tensor:
+        """Select survivors by rank, then novelty, then fitness."""
+        count = self.popsize if count is None else int(count)
+        if count < 1 or count > ranks.numel():
+            raise ValueError("count must be between 1 and the number of candidates")
+        order = sorted(
+            range(ranks.numel()),
+            key=lambda index: (
+                int(ranks[index].item()),
+                -float(novelty_scores[index].item()),
+                -float(fitness[index].item()),
+            ),
+        )
+        selected = order[:count]
+        return torch.tensor(
+            selected,
+            dtype=torch.long,
+            device=ranks.device,
+        )
+    
+    def update_archive(self, descriptors: torch.Tensor, fitness: torch.Tensor):
+        """Add sufficiently novel behavior descriptors to the archive."""
+        if descriptors.ndim != 2 or fitness.ndim != 1:
+            raise ValueError("descriptors must be 2D and fitness must be 1D")
+        if descriptors.shape[0] != fitness.shape[0]:
+            raise ValueError("descriptors and fitness must have matching lengths")
+
+        accepted_descriptors = []
+        accepted_fitness = []
+        archive = self.desc_archive
+
+        for descriptor, candidate_fitness in zip(descriptors, fitness):
+            if archive.shape[0] == 0:
+                is_novel = True
+            else:
+                nearest_distance = torch.cdist(
+                    descriptor.unsqueeze(0),
+                    archive,
+                ).min()
+                is_novel = bool(nearest_distance.item() >= self.archive_threshold)
+
+            if is_novel:
+                accepted_descriptors.append(descriptor.detach())
+                accepted_fitness.append(candidate_fitness.detach())
+                archive = torch.cat((archive, descriptor.detach().unsqueeze(0)), dim=0)
+
+        if accepted_descriptors:
+            self.desc_archive = archive
+            self.fitness_archive = torch.cat(
+                (
+                    self.fitness_archive,
+                    torch.stack(accepted_fitness),
+                ),
+                dim=0,
+            )
+
+        if self.desc_archive.shape[0] > self.max_archive_size:
+            keep = self._most_novel_archive_indices(self.max_archive_size)
+            self.desc_archive = self.desc_archive[keep]
+            self.fitness_archive = self.fitness_archive[keep]
+
+    def _most_novel_archive_indices(self, count: int) -> torch.Tensor:
+        """Return indices preserving the most diverse archive descriptors."""
+        distances = torch.cdist(self.desc_archive, self.desc_archive)
+        distances.fill_diagonal_(torch.inf)
+        archive_novelty = distances.min(dim=1).values
+        return torch.topk(archive_novelty, count, largest=True).indices

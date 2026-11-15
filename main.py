@@ -54,7 +54,7 @@ def run_diversity_example():
     # microrts_ai.lightRushAI). play(microrts_ai.lightRushAI, microrts_ai.lightRushAI,
     # step_speed=50)
     
-    config = GameConfig(render=True, verbose=False, max_steps=1)#, step_speed=10)
+    config = GameConfig(render=True, verbose=False, max_steps=2000)#, step_speed=10)
     game = Game(microrts_ai.lightRushAI, microrts_ai.lightRushAI,
                                                         #  "maps/16x16/basesWorkers16x16.xml", config)
                                                         "maps/4x4/base4x4.xml", config)

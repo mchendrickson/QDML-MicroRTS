@@ -1,8 +1,14 @@
 """Plays games between two players, records them, and scores each player with a list of diversity metrics."""
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import numpy as np  # Array maths for building the score vectors
 
 from recorder.recorder import GameRecorder  # Records both players' games from the Java game state
-from game import Game
+
+if TYPE_CHECKING:
+    from game import Game
 
 
 class DiversityEvaluator:

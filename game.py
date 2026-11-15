@@ -1,12 +1,15 @@
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from collections.abc import Callable
 
 import numpy as np
 from gym_microrts.envs.vec_env import MicroRTSBotVecEnv, MicroRTSGridModeVecEnv
 
 from agents import Agent, JavaBotAgent
 from recorder.recorder import GameRecorder
-from collections.abc import Callable
+from diversity import Metric, HeavyVsLight
+from diversity.example_metrics import EarlyEconomyVsLateEconomy, RangedVsMelee, WorkersVsCombatants
+from diversity.win_loss import WinLoss
 
 
 @dataclass(frozen=True)
@@ -29,6 +32,13 @@ class GameConfig:
     step_speed: float = 0.0
     verbose: bool = True
     reward_weights: tuple[float, ...] = (10.0, 1.0, 1.0, 0.2, 1.0, 4.0)
+    metrics: list[Metric] = field(default_factory=lambda: [
+        HeavyVsLight(),
+        RangedVsMelee(),
+        WorkersVsCombatants(),
+        EarlyEconomyVsLateEconomy(),
+        WinLoss(),
+    ])
     
     @property
     def reward_weight(self) -> np.ndarray:
