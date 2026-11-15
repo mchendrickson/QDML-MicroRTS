@@ -1,0 +1,68 @@
+# Settings for pcgrl.dqn. Run from the repository root:
+#
+#   .venv/bin/python -m pcgrl.dqn --config pcgrl/configs/dqn.yaml
+#   .venv/bin/python -m pcgrl.dqn --config pcgrl/configs/dqn.yaml --seed 2   # flags override the file
+#
+# Keys are the flag names with "_" for "-" (as in a run's args.json). Leave a key out to use its default from
+# `python -m pcgrl.dqn --help`. null = unset. These values match those defaults.
+
+# Run
+exp_name: pcgrl_dqn             # Name used in the run folder
+seed: 1
+torch_deterministic: true
+cuda: true                    # Use the GPU if one is available
+runs_dir: runs                # Where run folders are written
+logger: tensorboard           # Where metrics are logged: tensorboard or wandb
+wandb_project: qdml-microrts  # wandb project (with logger: wandb)
+wandb_entity: null            # wandb team or user (null = your default entity)
+representation: pcgrl.fsm:FSMRepresentation  # Representation subclass to build controllers with, as module:Class
+
+# Evaluation (EvaluateIndividual): every structure plays every opponent on every map, reps times
+num_workers: null             # Processes playing games in parallel (null = one per CPU core; 0 = main process)
+maps:                         # basesWorkers8x8 and variants B-J (A is identical to basesWorkers8x8)
+  - maps/8x8/basesWorkers8x8.xml
+  - maps/8x8/basesWorkers8x8B.xml
+  - maps/8x8/basesWorkers8x8C.xml
+  - maps/8x8/basesWorkers8x8D.xml
+  - maps/8x8/basesWorkers8x8E.xml
+  - maps/8x8/basesWorkers8x8F.xml
+  - maps/8x8/basesWorkers8x8G.xml
+  - maps/8x8/basesWorkers8x8H.xml
+  - maps/8x8/basesWorkers8x8I.xml
+  - maps/8x8/basesWorkers8x8J.xml
+opponents:                    # microrts_ai bot names
+  - lightRushAI
+reps: 1                       # Games per (map, opponent); games against a bot are deterministic, so keep 1
+max_steps: 1000               # Step limit per game
+min_win_rate: 0.5             # Win rate needed to enter the archive; above it elites are compared by how central
+                              # they are in their cell, not by strength (null = compare by win rate)
+target_win_rate: null         # Make fitness peak at this win rate (only with min_win_rate: null)
+
+# MAP-Elites and the generator env
+bins: 5                       # Archive bins per descriptor; odd, so bin centres include -1, 0 and 1
+random_init: 20               # Random structures to seed the archive with (R_M)
+max_edits: 32                 # Edit actions allowed per episode
+
+# Run length: set total_evaluations to compare methods and seeds on the same budget of games
+total_evaluations: null       # Stop after this many structures are evaluated, seeds included (replaces total_timesteps)
+snapshots: 10                 # With total_evaluations: archive snapshots saved, evenly spaced over the budget
+total_timesteps: 50000        # Total edit steps over all envs (ignored with total_evaluations)
+save_interval: null           # Steps per env between saves (null = 2 * max_edits)
+
+# DQN (CleanRL defaults unless noted)
+learning_rate: 0.00025
+num_envs: 4                   # Structures generated side by side (CleanRL: 1)
+buffer_size: 50000            # Replay buffer size (CleanRL: 10000)
+gamma: 0.99
+tau: 1.0                      # Target network update rate (1 = hard copy)
+target_network_frequency: 500 # Edit steps, over all envs, between target updates
+batch_size: 128
+start_e: 1.0
+end_e: 0.05
+exploration_fraction: 0.5     # Fraction of the run over which epsilon decays
+learning_starts: 1000         # Edit steps, over all envs, before learning (CleanRL: 10000)
+train_frequency: 10           # Edit steps, over all envs, per gradient step
+hidden_size: 256              # Width of the Q-network (CleanRL: 120, 84)
+double_q: true                # Double DQN, against overestimation over thousands of actions (CleanRL: false)
+huber: true                   # Huber loss instead of MSE (CleanRL: false)
+max_grad_norm: 10.0           # Gradient norm clip (null = none; CleanRL: none)
