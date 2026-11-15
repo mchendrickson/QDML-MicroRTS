@@ -51,3 +51,6 @@ matplotlib~=3.5.3
 tensorboard
 torch
 pyyaml
+
+evotorch
+conv-lstm

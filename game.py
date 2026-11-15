@@ -164,7 +164,7 @@ class Game:
         if not agents:  
             return [[]]     # Bot-vs-bot: the Java bots choose their own actions.
         
-        # shape (num_envs, 256, 78), which says which options are legal for each slot's player
+        # shape (num_envs, h * w, 78), which says which options are legal for each slot's player
         mask = envs.get_action_mask()
         
         # shape (num_envs, 1792)
@@ -192,7 +192,7 @@ class Game:
         if recorder is not None:
             recorder.before_step(envs.render_client)
         
-        # Advance the game one tick. Any Java bot picks its own moves internally.    
+        # Advance the game one tick. Any Java bot picks its own moves internally.
         obs, reward, done, infos = envs.step(actions)
         
         # Let the recorder see which actions this step started

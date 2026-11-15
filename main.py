@@ -12,6 +12,41 @@ from game import Game, GameConfig
 from diversity import DiversityEvaluator, HeavyVsLight
 from diversity.example_metrics import EarlyEconomyVsLateEconomy, RangedVsMelee, WorkersVsCombatants
 
+from neuroevolution_dns.neuroevolution import ConvLSTMAgent
+from agents import RandomAgent
+
+
+def conv_lstm_example():
+    """Render an untrained ConvLSTM agent against a random agent."""
+    agent = ConvLSTMAgent()
+    foe = RandomAgent(seed=0)
+
+    game = Game(
+        agent,
+        foe,
+        # microrts_ai.lightRushAI,
+        # "maps/4x4/base4x4.xml",
+        "maps/8x8/basesWorkers8x8Obstacle.xml",
+        GameConfig(render=True, verbose=True, max_steps=2000),
+    )
+
+    game.play()
+
+
+def run_conv_lstm_train_example():
+    """Run a short EvoTorch training example and save its checkpoint."""
+    command = [
+        sys.executable,
+        "-m",
+        "neuroevolution_dns.train",
+        "--generations", "2",
+        "--popsize", "4",
+        "--max-steps", "100",
+        "--map", "maps/8x8/basesWorkers8x8Obstacle.xml",
+        "--checkpoint", "runs/main_conv_lstm.pt",
+    ]
+    subprocess.run(command, check=True)
+
 
 def run_diversity_example():
     # Pick the two players here. Each can be a Python Agent subclass (e.g. RandomAgent(seed=0)) or a
@@ -19,15 +54,18 @@ def run_diversity_example():
     # microrts_ai.lightRushAI). play(microrts_ai.lightRushAI, microrts_ai.lightRushAI,
     # step_speed=50)
     
-    config = GameConfig(render=False, verbose=False)
+    config = GameConfig(render=True, verbose=False, max_steps=1)#, step_speed=10)
     game = Game(microrts_ai.lightRushAI, microrts_ai.lightRushAI,
-                                                         "maps/16x16/basesWorkers16x16.xml", config)
+                                                        #  "maps/16x16/basesWorkers16x16.xml", config)
+                                                        "maps/4x4/base4x4.xml", config)
+                                                        # "maps/BroodWar/(2)Benzene.scxA.xml", config)
+                                                        # "maps/8x8/basesWorkers8x8Obstacle.xml", config)
     
     # Default metrics; one score per metric, in this order
     metrics = [HeavyVsLight(), RangedVsMelee(), WorkersVsCombatants(), EarlyEconomyVsLateEconomy()]
     
     # Measure both players' diversity from games between them, and print each player's scores 
-    evaluator = DiversityEvaluator(metrics, num_games=5)
+    evaluator = DiversityEvaluator(metrics, num_games=1)
     scores = evaluator.evaluate(game)
     for p, player in enumerate((game.p0, game.p1)):
         print(f"Player {p} ({Agent.name(player)}):")
@@ -67,8 +105,15 @@ if __name__ == '__main__':
         run_diversity_example()
     elif mode == "pcgrl":
         run_pcgrl_train_example()
+    elif mode == "conv_lstm":
+        conv_lstm_example()
+    elif mode == "conv_lstm_train":
+        run_conv_lstm_train_example()
     else:
-        raise SystemExit(f"unknown mode {mode!r}; choose 'diversity' or 'pcgrl'")
+        raise SystemExit(
+            f"unknown mode {mode!r}; choose 'diversity', 'pcgrl', "
+            "'conv_lstm', or 'conv_lstm_train'"
+        )
 
     # On macOS, shutting down the JVM at exit can hang
     if sys.platform == "darwin":  
