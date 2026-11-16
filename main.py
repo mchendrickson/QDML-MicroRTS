@@ -57,9 +57,10 @@ def run_diversity_example():
     config = GameConfig(render=True, verbose=False, max_steps=2000)#, step_speed=10)
     game = Game(microrts_ai.lightRushAI, microrts_ai.lightRushAI,
                                                         #  "maps/16x16/basesWorkers16x16.xml", config)
-                                                        "maps/4x4/base4x4.xml", config)
+                                                        # "maps/4x4/base4x4.xml", config)
                                                         # "maps/BroodWar/(2)Benzene.scxA.xml", config)
                                                         # "maps/8x8/basesWorkers8x8Obstacle.xml", config)
+                                                        "maps/BWDistantResources32x32.xml", config)
     
     # Default metrics; one score per metric, in this order
     metrics = [HeavyVsLight(), RangedVsMelee(), WorkersVsCombatants(), EarlyEconomyVsLateEconomy()]

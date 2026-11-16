@@ -239,11 +239,15 @@ class ConvLSTMProblem(NEProblem):
         map_path="maps/8x8/basesWorkers8x8Obstacle.xml",
         max_steps=200,
         opponent=microrts_ai.lightRushAI,
+        device=None,
         evaluator: DiversityEvaluator = None,
     ):
         self.map_path = map_path
         self.max_steps = max_steps
         self.opponent = opponent
+        self.policy_device = torch.device(
+            device or ("cuda" if torch.cuda.is_available() else "cpu")
+        )
         self.evaluator = evaluator
         if self.evaluator is None:
             metrics = GameConfig(
@@ -263,11 +267,11 @@ class ConvLSTMProblem(NEProblem):
             network_eval_func=self.evaluate_network,
             initial_bounds=(-0.1, 0.1),
             eval_data_length=max(0, len(self.evaluator.metrics) - 1),
-            device="cpu",
+            device=self.policy_device,
         )
 
     def evaluate_network(self, network):
-        agent = ConvLSTMAgent(policy=network, device="cpu")
+        agent = ConvLSTMAgent(policy=network, device=self.policy_device)
 
         game = Game(
             agent,

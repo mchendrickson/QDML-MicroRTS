@@ -18,16 +18,16 @@ from neuroevolution_dns.checkpoint import (
     save_training_checkpoint,
 )
 from neuroevolution_dns.neuroevolution import ConvLSTMAgent, ConvLSTMProblem
-from neuroevolution_dns.train import make_searcher
+from neuroevolution_dns.train import make_searcher, resolve_device, resolve_opponent
 
 
-def watch_policy(problem, parameters, map_path, play_steps, step_speed, label):
+def watch_policy(problem, parameters, map_path, opponent, play_steps, step_speed, label, device):
     policy = problem.parameterize_net(parameters)
-    agent = ConvLSTMAgent(policy=policy)
+    agent = ConvLSTMAgent(policy=policy, device=device)
     print(f"Watching {label}...")
     game = Game(
         agent,
-        microrts_ai.lightRushAI,
+        opponent,
         map_path,
         GameConfig(
             render=True,
@@ -46,6 +46,8 @@ def main():
     parser.add_argument("--train-steps", type=int, default=1000, help="Training game limit.")
     parser.add_argument("--play-steps", type=int, default=1000, help="Viewing game limit.")
     parser.add_argument("--step-speed", type=float, default=30.0, help="Rendered steps per second.")
+    parser.add_argument("--device", default="cpu", choices=("cpu", "cuda"))
+    parser.add_argument("--opponent", default="lightRushAI", help="microrts_ai opponent name.")
     parser.add_argument("--checkpoint", default="runs/conv_lstm_best.pt", help="Checkpoint path.")
     parser.add_argument(
         "--subset-checkpoint",
@@ -71,6 +73,8 @@ def main():
         help="Watch every policy in the quality-diverse subset.",
     )
     args = parser.parse_args()
+    device = resolve_device(args.device)
+    opponent = resolve_opponent(args.opponent)
     if args.load_checkpoint and args.load_subset:
         parser.error("--load-checkpoint and --load-subset are mutually exclusive")
 
@@ -97,6 +101,8 @@ def main():
     problem = ConvLSTMProblem(
         map_path=map_path,
         max_steps=train_steps,
+        opponent=opponent,
+        device=device,
     )
 
     if args.load_subset:
@@ -118,9 +124,11 @@ def main():
                 problem,
                 parameters[index],
                 map_path,
+                opponent,
                 args.play_steps,
                 args.step_speed,
                 f"subset policy {index}",
+                device,
             )
         return
     elif args.load_checkpoint:
@@ -168,9 +176,11 @@ def main():
         problem,
         best_parameters,
         map_path,
+        opponent,
         args.play_steps,
         args.step_speed,
         "the best policy",
+        device,
     )
 
 

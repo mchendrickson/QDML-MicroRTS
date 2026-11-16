@@ -24,7 +24,7 @@ def main():
     )
     args = parser.parse_args()
 
-    agent = ConvLSTMAgent()
+    agent = ConvLSTMAgent(device="cuda")
     wins = draws = losses = 0
     steps = 0
     started = time.perf_counter()
@@ -32,7 +32,8 @@ def main():
     for _ in range(args.games):
         game = Game(
             agent,
-            microrts_ai.lightRushAI,
+            # microrts_ai.lightRushAI,
+            microrts_ai.coacAI,
             args.map_path,
             GameConfig(render=False, verbose=False, max_steps=args.max_steps),
         )
