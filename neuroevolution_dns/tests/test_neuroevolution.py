@@ -1,13 +1,15 @@
 """Fast CPU-only tests for the ConvLSTM policy contract.
 
 Run with:
-    python -m unittest neuroevolution_dns.test_neuroevolution
+    python -m unittest neuroevolution_dns.tests.test_neuroevolution
 """
 import unittest
 
 import torch
 
-from neuroevolution_dns.neuroevolution import ConvLSTMPolicy
+from neuroevolution_dns.convlstm_policy import ConvLSTMPolicy
+from neuroevolution_dns.convlstm_problem import ConvLSTMProblem
+from neuroevolution_dns.neuroevolution import DominatedNoveltySearch
 
 
 ACTION_SIZES = (6, 4, 4, 4, 4, 7, 49)
@@ -71,6 +73,66 @@ class ConvLSTMPolicyTests(unittest.TestCase):
         self.assertEqual(actions.shape, (1, 7, 16, 16))
         self.assertEqual(next_state[0].shape, (1, 16, 8, 8))
         self.assertEqual(next_state[1].shape, (1, 16, 8, 8))
+
+
+class DominatedNoveltySearchTests(unittest.TestCase):
+    def test_scores_distance_to_fitter_candidates_only(self):
+        searcher = DominatedNoveltySearch.__new__(DominatedNoveltySearch)
+        searcher.k = 2
+        fitness = torch.tensor([3.0, 2.0, 1.0, 1.0])
+        descriptors = torch.tensor([[0.0], [1.0], [10.0], [20.0]])
+
+        scores = searcher._compute_dominated_novelty(fitness, descriptors)
+
+        self.assertTrue(torch.isinf(scores[0]))
+        self.assertEqual(scores[1].item(), 1.0)
+        self.assertEqual(
+            searcher._select_survivors(scores, count=2).tolist(),
+            [0, 3],
+        )
+
+    def test_candidates_without_fitter_neighbors_receive_infinity(self):
+        searcher = DominatedNoveltySearch.__new__(DominatedNoveltySearch)
+        searcher.k = 5
+        searcher.popsize = 4
+        searcher._operators = []
+
+        scores = searcher._compute_dominated_novelty(
+            torch.tensor([1.0]),
+            torch.tensor([[2.0]]),
+        )
+
+        self.assertTrue(torch.isinf(scores[0]))
+
+    def test_reproduction_uses_top_half_of_dns_scores(self):
+        searcher = DominatedNoveltySearch.__new__(DominatedNoveltySearch)
+        searcher.k = 2
+        searcher.popsize = 4
+        searcher._operators = []
+
+        scores = torch.tensor([0.1, 0.9, 0.4, 0.7])
+
+        self.assertEqual(
+            searcher._select_reproduction_parents(scores).tolist(),
+            [1, 3],
+        )
+
+
+class ConvLSTMProblemTests(unittest.TestCase):
+    def test_scores_are_averaged_across_opponents(self):
+        scores = ConvLSTMProblem.aggregate_scores(
+            [
+                [1.0, 0.5, 1.0],
+                [0.0, -0.5, 0.0],
+            ]
+        )
+
+        self.assertTrue(
+            torch.allclose(
+                torch.from_numpy(scores),
+                torch.tensor([0.5, 0.0, 0.5]),
+            )
+        )
 
 
 if __name__ == "__main__":

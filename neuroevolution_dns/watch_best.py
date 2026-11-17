@@ -17,8 +17,14 @@ from neuroevolution_dns.checkpoint import (
     save_quality_diverse_checkpoint,
     save_training_checkpoint,
 )
-from neuroevolution_dns.neuroevolution import ConvLSTMAgent, ConvLSTMProblem
-from neuroevolution_dns.train import make_searcher, resolve_device, resolve_opponent
+from neuroevolution_dns.convlstm_agent import ConvLSTMAgent
+from neuroevolution_dns.convlstm_problem import ConvLSTMProblem
+from neuroevolution_dns.train import (
+    DEFAULT_OPPONENTS,
+    make_searcher,
+    resolve_device,
+    resolve_opponents,
+)
 
 
 def watch_policy(problem, parameters, map_path, opponent, play_steps, step_speed, label, device):
@@ -47,7 +53,9 @@ def main():
     parser.add_argument("--play-steps", type=int, default=1000, help="Viewing game limit.")
     parser.add_argument("--step-speed", type=float, default=30.0, help="Rendered steps per second.")
     parser.add_argument("--device", default="cpu", choices=("cpu", "cuda"))
-    parser.add_argument("--opponent", default="lightRushAI", help="microrts_ai opponent name.")
+    parser.add_argument("--opponents", nargs="+", default=list(DEFAULT_OPPONENTS))
+    parser.add_argument("--opponent", dest="single_opponent",
+                        help="Deprecated single-opponent alias for --opponents.")
     parser.add_argument("--checkpoint", default="runs/conv_lstm_best.pt", help="Checkpoint path.")
     parser.add_argument(
         "--subset-checkpoint",
@@ -56,7 +64,11 @@ def main():
     )
     parser.add_argument("--map", dest="map_path", help="Map path; checkpoint map is used when omitted.")
     parser.add_argument("--k", type=int, default=5, help="Nearest neighbors used for novelty.")
-    parser.add_argument("--archive-threshold", type=float, default=0.1)
+    parser.add_argument(
+        "--crossover",
+        action="store_true",
+        help="Use crossover when training a new population.",
+    )
     parser.add_argument(
         "--policy-index",
         type=int,
@@ -74,7 +86,8 @@ def main():
     )
     args = parser.parse_args()
     device = resolve_device(args.device)
-    opponent = resolve_opponent(args.opponent)
+    opponent_names = [args.single_opponent] if args.single_opponent else args.opponents
+    opponents = resolve_opponents(opponent_names)
     if args.load_checkpoint and args.load_subset:
         parser.error("--load-checkpoint and --load-subset are mutually exclusive")
 
@@ -101,7 +114,7 @@ def main():
     problem = ConvLSTMProblem(
         map_path=map_path,
         max_steps=train_steps,
-        opponent=opponent,
+        opponents=opponents,
         device=device,
     )
 
@@ -124,7 +137,7 @@ def main():
                 problem,
                 parameters[index],
                 map_path,
-                opponent,
+                opponents[0],
                 args.play_steps,
                 args.step_speed,
                 f"subset policy {index}",
@@ -142,7 +155,7 @@ def main():
             problem,
             args.popsize,
             args.k,
-            args.archive_threshold,
+            args.crossover,
         )
 
         for generation in range(1, args.generations + 1):
@@ -155,12 +168,13 @@ def main():
                 generation,
                 map_path,
                 args.train_steps,
+                args.crossover,
+                opponent_names,
             )
             print(
                 f"generation={generation} "
                 f"population_best={fitness.max().item():.3f} "
-                f"population_mean={fitness.mean().item():.3f} "
-                f"archive_size={searcher.desc_archive.shape[0]}"
+                f"population_mean={fitness.mean().item():.3f}"
             )
 
         save_quality_diverse_checkpoint(
@@ -176,7 +190,7 @@ def main():
         problem,
         best_parameters,
         map_path,
-        opponent,
+        opponents[0],
         args.play_steps,
         args.step_speed,
         "the best policy",

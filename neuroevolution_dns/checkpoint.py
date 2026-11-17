@@ -40,7 +40,15 @@ def save_best(path, parameters, fitness, generation, map_path, max_steps):
     )
 
 
-def save_training_checkpoint(path, searcher, generation, map_path, max_steps):
+def save_training_checkpoint(
+    path,
+    searcher,
+    generation,
+    map_path,
+    max_steps,
+    crossover=False,
+    opponents=None,
+):
     """Save the current best policy and search state to resume training."""
     population = searcher.population
     best_index = population.argbest()
@@ -51,21 +59,19 @@ def save_training_checkpoint(path, searcher, generation, map_path, max_steps):
         best_fitness = population_evals[best_index, 0]
 
     payload = {
-        "format_version": 3,
+        "format_version": 7,
         "algorithm": type(searcher).__name__,
         "parameters": _plain_tensor(population.values[best_index]),
         "fitness": float(best_fitness),
         "generation": int(generation),
         "map_path": map_path,
         "max_steps": int(max_steps),
+        "crossover": bool(crossover),
+        "opponents": list(opponents) if opponents is not None else None,
         "population_values": _plain_tensor(population.values),
         "population_evals": population_evals,
         "torch_rng_state": torch.get_rng_state(),
     }
-    if hasattr(searcher, "desc_archive"):
-        payload["archive_descriptors"] = _plain_tensor(searcher.desc_archive)
-        payload["archive_fitness"] = _plain_tensor(searcher.fitness_archive)
-
     _atomic_save(payload, path)
 
 
@@ -77,9 +83,6 @@ def save_quality_diverse_checkpoint(
     max_steps,
 ):
     """Save a quality-diverse subset of a DNS population for comparison."""
-    if not hasattr(searcher, "desc_archive"):
-        raise ValueError("A DNS searcher is required for a quality-diverse subset")
-
     population = searcher.population
     if count < 1 or count > len(population):
         raise ValueError("count must be between 1 and the population size")
@@ -87,9 +90,8 @@ def save_quality_diverse_checkpoint(
     evaluations = population.evals.as_subclass(torch.Tensor)
     fitness = evaluations[:, 0]
     descriptors = evaluations[:, 1:]
-    novelty = searcher._compute_novelty(descriptors)
-    ranks = searcher._compute_dominated_ranks(fitness, novelty)
-    selected = searcher._select_survivors(ranks, fitness, novelty, count=count)
+    novelty = searcher._compute_dominated_novelty(fitness, descriptors)
+    selected = searcher._select_survivors(novelty, count=count)
 
     _atomic_save(
         {
@@ -110,6 +112,6 @@ def save_quality_diverse_checkpoint(
 def load_best(path):
     """Load either a policy-only or resumable checkpoint."""
     checkpoint = torch.load(path, map_location="cpu")
-    if checkpoint.get("format_version") not in (1, 2, 3, 4):
+    if checkpoint.get("format_version") not in (1, 2, 3, 4, 5, 6, 7):
         raise ValueError(f"Unsupported checkpoint format: {path}")
     return checkpoint

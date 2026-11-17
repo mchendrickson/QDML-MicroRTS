@@ -1,10 +1,48 @@
-"""Train the neural MicroRTS policy with dominated novelty search.
+"""Train neural MicroRTS policies with Dominated Novelty Search.
 
-Examples:
-    python -m neuroevolution_dns.train --generations 10 --popsize 8
-    python -m neuroevolution_dns.train --resume --checkpoint runs/conv_lstm_best.pt
-    python -m neuroevolution_dns.watch_best --load-subset --subset-checkpoint runs/conv_lstm_subset.pt
-    python -m neuroevolution_dns.train --generations 20 --popsize 8 --max-steps 1000 --device cpu --opponent coacAI --checkpoint-every 5 --log-every 1 --log-file runs/coac_dns.jsonl --profile runs/coac_dns.prof --checkpoint runs/coac_dns.pt
+Run this module from the repository root:
+
+    python -m neuroevolution_dns.train --generations 20 --popsize 8
+
+Every candidate is evaluated against the default opponent set:
+``lightRushAI POHeavyRush POWorkerRush PORangedRush``. To use a different
+set, pass one or more names:
+
+    python -m neuroevolution_dns.train \
+        --opponents lightRushAI POHeavyRush POWorkerRush PORangedRush
+
+Common workflows:
+
+    # Enable crossover and parallel candidate evaluation.
+    python -m neuroevolution_dns.train \
+        --generations 20 --popsize 8 --crossover --num-actors 2
+
+    # Save checkpoints and JSON-lines generation logs.
+    python -m neuroevolution_dns.train \
+        --checkpoint runs/dns.pt \
+        --checkpoint-every 5 \
+        --log-file runs/dns.jsonl
+
+    # Resume with the same population, architecture, opponents, and settings.
+    python -m neuroevolution_dns.train \
+        --resume --checkpoint runs/dns.pt
+
+    # Compare DNS-selected candidates after training and save GIFs.
+    python -m neuroevolution_dns.train \
+        --comparison-count 4 \
+        --comparison-file runs/dns-comparison.json \
+        --comparison-videos runs/dns-videos
+
+    # Watch a single saved policy or the quality-diverse subset.
+    python -m neuroevolution_dns.watch_best \
+        --load-checkpoint --checkpoint runs/dns.pt
+    python -m neuroevolution_dns.watch_best \
+        --load-subset --subset-checkpoint runs/conv_lstm_subset.pt
+
+Use ``python -m neuroevolution_dns.train --help`` and
+``python -m neuroevolution_dns.watch_best --help`` for the complete option
+lists. The package's public classes are re-exported from
+``neuroevolution_dns``.
 """
 import argparse
 import cProfile
@@ -13,17 +51,25 @@ import pstats
 import time
 
 from gym_microrts import microrts_ai
-
-from gym_microrts import microrts_ai
 import torch
-from evotorch.operators import GaussianMutation
+from evotorch.operators import GaussianMutation, SimulatedBinaryCrossOver
 
 from neuroevolution_dns.checkpoint import (
     load_best,
     save_quality_diverse_checkpoint,
     save_training_checkpoint,
 )
-from neuroevolution_dns.neuroevolution import ConvLSTMProblem, DominatedNoveltySearch
+from neuroevolution_dns.comparison import compare_candidates, save_comparison
+from neuroevolution_dns.convlstm_problem import ConvLSTMProblem
+from neuroevolution_dns.neuroevolution import DominatedNoveltySearch
+
+
+DEFAULT_OPPONENTS = (
+    "lightRushAI",
+    "POHeavyRush",
+    "POWorkerRush",
+    "PORangedRush",
+)
 
 
 def resolve_device(name):
@@ -39,25 +85,41 @@ def resolve_opponent(name):
     return opponent
 
 
+def resolve_opponents(names):
+    return [resolve_opponent(name) for name in names]
+
+
 def write_log(path, record):
     if path is not None:
         with open(path, "a", encoding="utf-8") as file:
             file.write(json.dumps(record) + "\n")
 
 
-def make_searcher(problem, popsize, k, archive_threshold):
+def make_searcher(problem, popsize, k, crossover=False):
+    if crossover and popsize < 2:
+        raise ValueError("crossover requires popsize to be at least 2")
+    operators = []
+    if crossover:
+        operators.append(
+            SimulatedBinaryCrossOver(
+                problem,
+                tournament_size=2,
+                eta=10.0,
+                num_children=popsize,
+            )
+        )
+    operators.append(
+        GaussianMutation(
+            problem,
+            stdev=0.02,
+            mutation_probability=0.05,
+        )
+    )
     return DominatedNoveltySearch(
         problem,
-        operators=[
-            GaussianMutation(
-                problem,
-                stdev=0.02,
-                mutation_probability=0.05,
-            )
-        ],
+        operators=operators,
         popsize=popsize,
         k=k,
-        archive_threshold=archive_threshold,
     )
 
 
@@ -65,7 +127,8 @@ def population_diversity(searcher):
     """Return novelty and descriptor-spread statistics for the current population."""
     evaluations = searcher.population.evals.as_subclass(torch.Tensor)
     descriptors = evaluations[:, 1:]
-    novelty = searcher._compute_novelty(descriptors)
+    fitness = evaluations[:, 0]
+    novelty = searcher._compute_dominated_novelty(fitness, descriptors)
 
     if len(descriptors) < 2:
         mean_pairwise_distance = 0.0
@@ -85,15 +148,14 @@ def population_diversity(searcher):
         "mean_novelty": float(novelty.mean().item()),
         "max_novelty": float(novelty.max().item()),
         "mean_pairwise_distance": mean_pairwise_distance,
-        "archive_size": searcher.desc_archive.shape[0],
     }
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--generations", type=int, default=5, help="Generations to run.")
+    parser.add_argument("--generations", type=int, default=20, help="Generations to run.")
     parser.add_argument("--popsize", type=int, default=8, help="Population size.")
-    parser.add_argument("--max-steps", type=int, default=100, help="Step limit per game.")
+    parser.add_argument("--max-steps", type=int, default=1000, help="Step limit per game.")
     parser.add_argument("--checkpoint", default="runs/conv_lstm_best.pt", help="Checkpoint path.")
     parser.add_argument(
         "--subset-checkpoint",
@@ -108,18 +170,37 @@ def main():
     )
     parser.add_argument("--resume", action="store_true", help="Resume from the checkpoint.")
     parser.add_argument("--device", default="cpu", choices=("cpu", "cuda"))
-    parser.add_argument("--opponent", default="lightRushAI", help="microrts_ai opponent name.")
+    parser.add_argument(
+        "--opponents",
+        nargs="+",
+        default=list(DEFAULT_OPPONENTS),
+        help="microrts_ai bots every candidate plays against.",
+    )
+    parser.add_argument(
+        "--opponent",
+        dest="single_opponent",
+        help="Deprecated single-opponent alias for --opponents.",
+    )
     parser.add_argument("--checkpoint-every", type=int, default=1)
     parser.add_argument("--log-every", type=int, default=1)
     parser.add_argument("--log-file", help="Append generation records as JSON Lines.")
     parser.add_argument("--profile", help="Write a cProfile report to this path.")
     parser.add_argument("--k", type=int, default=5, help="Nearest neighbors used for novelty.")
+    parser.add_argument("--num-actors", type=int, default=0,
+                        help="Parallel EvoTorch evaluation actors; 0 evaluates in this process.")
     parser.add_argument(
-        "--archive-threshold",
-        type=float,
-        default=0.1,
-        help="Minimum descriptor distance for archive insertion.",
+        "--crossover",
+        action="store_true",
+        help="Create children with simulated binary crossover before mutation.",
     )
+    parser.add_argument("--comparison-count", type=int, default=4,
+                        help="Number of high-fitness policies to compare after training.")
+    parser.add_argument("--comparison-file",
+                        help="Write post-training opponent comparison as JSON.")
+    parser.add_argument("--comparison-videos",
+                        help="Directory for optional candidate/opponent GIF recordings.")
+    parser.add_argument("--comparison-step-speed", type=float, default=30.0,
+                        help="Playback rate used for comparison GIFs.")
     parser.add_argument(
         "--map",
         default="maps/8x8/basesWorkers8x8Obstacle.xml",
@@ -131,18 +212,25 @@ def main():
         parser.error("--checkpoint-every and --log-every must be positive")
     if args.subset_size < 1 or args.subset_size > args.popsize:
         parser.error("--subset-size must be between 1 and --popsize")
+    if args.num_actors < 0:
+        parser.error("--num-actors must be non-negative")
+    if args.comparison_count < 1 or args.comparison_count > args.popsize:
+        parser.error("--comparison-count must be between 1 and --popsize")
+    opponent_names = [args.single_opponent] if args.single_opponent else args.opponents
+    opponents = resolve_opponents(opponent_names)
 
     problem = ConvLSTMProblem(
         map_path=args.map_path,
         max_steps=args.max_steps,
-        opponent=resolve_opponent(args.opponent),
+        opponents=opponents,
         device=resolve_device(args.device),
+        num_actors=args.num_actors,
     )
     searcher = make_searcher(
         problem,
         args.popsize,
         args.k,
-        args.archive_threshold,
+        args.crossover,
     )
 
     first_generation = 1
@@ -150,6 +238,16 @@ def main():
         checkpoint = load_best(args.checkpoint)
         if checkpoint.get("algorithm") != "DominatedNoveltySearch":
             raise ValueError("Checkpoint was not created by DominatedNoveltySearch")
+        if checkpoint.get("crossover", False) != args.crossover:
+            raise ValueError(
+                "Checkpoint crossover setting does not match --crossover. "
+                "Resume with the same reproduction configuration."
+            )
+        if checkpoint.get("opponents") is not None and checkpoint["opponents"] != opponent_names:
+            raise ValueError(
+                "Checkpoint opponents do not match --opponents. "
+                "Resume with the original opponent list."
+            )
         if "population_values" not in checkpoint:
             raise ValueError("Checkpoint does not contain a resumable population")
         if checkpoint["population_values"].shape != searcher.population.values.shape:
@@ -164,19 +262,8 @@ def main():
             raise ValueError("Checkpoint policy shape does not match this policy")
         if checkpoint["population_evals"].shape != searcher.population.evals.shape:
             raise ValueError("Checkpoint evaluation shape does not match this problem")
-        if "archive_descriptors" not in checkpoint or "archive_fitness" not in checkpoint:
-            raise ValueError("Checkpoint does not contain a DNS archive")
-
         searcher.population.set_values(checkpoint["population_values"])
         searcher.population.set_evals(checkpoint["population_evals"])
-        searcher.desc_archive = checkpoint["archive_descriptors"].to(
-            device=problem.device,
-            dtype=problem.eval_dtype,
-        )
-        searcher.fitness_archive = checkpoint["archive_fitness"].to(
-            device=problem.device,
-            dtype=problem.eval_dtype,
-        )
         # EvoTorch does not expose a public setter for this counter.
         searcher._steps_count = int(checkpoint["generation"])
         torch.set_rng_state(checkpoint["torch_rng_state"])
@@ -206,6 +293,8 @@ def main():
                     generation,
                     args.map_path,
                     args.max_steps,
+                    args.crossover,
+                    opponent_names,
                 )
             if generation % args.log_every == 0 or final_generation:
                 write_log(args.log_file, record)
@@ -216,8 +305,7 @@ def main():
                     f"population_worst={record['population_worst']:.3f} "
                     f"mean_novelty={record['mean_novelty']:.3f} "
                     f"max_novelty={record['max_novelty']:.3f} "
-                    f"mean_pairwise_distance={record['mean_pairwise_distance']:.3f} "
-                    f"archive_size={record['archive_size']}"
+                    f"mean_pairwise_distance={record['mean_pairwise_distance']:.3f}"
                 )
 
     if args.profile:
@@ -236,6 +324,36 @@ def main():
         args.max_steps,
     )
     print(f"saved_subset={args.subset_checkpoint} size={args.subset_size}")
+
+    evaluations = searcher.population.evals.as_subclass(torch.Tensor)
+    comparison_novelty = searcher._compute_dominated_novelty(
+        evaluations[:, 0],
+        evaluations[:, 1:],
+    )
+    candidate_indices = searcher._select_survivors(
+        comparison_novelty,
+        count=args.comparison_count,
+    ).tolist()
+    comparison = compare_candidates(
+        problem,
+        searcher.population,
+        candidate_indices,
+        opponent_names,
+        opponents,
+        videos_dir=args.comparison_videos,
+        step_speed=args.comparison_step_speed,
+    )
+    if args.comparison_file:
+        save_comparison(args.comparison_file, comparison)
+        print(f"saved_comparison={args.comparison_file}")
+    for opponent_name, summary in comparison["opponents"].items():
+        print(
+            f"opponent={opponent_name} "
+            f"wins={summary['candidate_wins']} "
+            f"draws={summary['candidate_draws']} "
+            f"losses={summary['candidate_losses']} "
+            f"defeated_by_least_candidates={summary['defeated_by_least_candidates']}"
+        )
 
 
 if __name__ == "__main__":

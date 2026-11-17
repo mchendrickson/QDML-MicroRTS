@@ -37,7 +37,7 @@ class GameConfig:
         RangedVsMelee(),
         WorkersVsCombatants(),
         EarlyEconomyVsLateEconomy(),
-        WinLoss(),
+        # WinLoss(),
     ])
     
     @property
@@ -64,12 +64,17 @@ class Game:
         self.map_path = map_path
         self.config = config
         
-    def play(self, recorder: GameRecorder | None = None) -> int | None:
+    def play(
+        self,
+        recorder: GameRecorder | None = None,
+        frame_callback: Callable[[np.ndarray], None] | None = None,
+    ) -> int | None:
         """
         Play one game between self.p0 and self.p1 and return the winner (0, 1, or None for a
         draw/timeout).
         
         recorder:  Object that records the game before and after each step. (Optional)
+        frame_callback: Called with an RGB frame after each rendered step. (Optional)
         """
         envs = self._make_env()
         
@@ -83,6 +88,8 @@ class Game:
             winner = None  # Stays None if the game ends in a draw or hits max_steps
             
             for step in range(self.config.max_steps):
+                if frame_callback is not None:
+                    frame_callback(envs.render("rgb_array"))
                 if self.config.render:
                     envs.render()  # opens/updates the MicroRTS game window
                     step_start = time.monotonic()

@@ -9,7 +9,7 @@ import time
 from gym_microrts import microrts_ai
 
 from game import Game, GameConfig
-from neuroevolution_dns.neuroevolution import ConvLSTMAgent
+from neuroevolution_dns.convlstm_agent import ConvLSTMAgent
 
 
 def main():
