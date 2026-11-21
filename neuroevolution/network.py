@@ -17,7 +17,7 @@ PATCH_SIZE = 2  # The convolution reads the map in non-overlapping 2x2 patches, 
 NUM_ACTION_OUTPUTS = 78  # One network output per option in a cell's action mask (layout described in agents.base)
 
 
-DEFAULT_HIDDEN = (32, 32, 32)  # Sizes of the hidden layers, in order
+DEFAULT_HIDDEN = (32, 32)  # Sizes of the hidden layers, in order
 
 PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
 # Where training runs may be: train.py writes to runs/ under whatever directory it was started from

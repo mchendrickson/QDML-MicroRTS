@@ -18,7 +18,7 @@ from main import play
 from neuroevolution.evaluate import DEFAULT_MAPS, SELF_PLAY, make_opponent
 from neuroevolution.network import RUNS_DIRS, ObsNetwork, ObsNetworkAgent, load_network
 
-DEFAULT_OPPONENTS = ["lightRushAI", "POHeavyRush", "POWorkerRush", "PORangedRush", "CoacAI"]
+DEFAULT_OPPONENTS = ["lightRushAI", "POHeavyRush", "POWorkerRush", "PORangedRush", "coacAI"]
 
 
 def run_label(path):

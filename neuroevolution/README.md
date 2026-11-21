@@ -53,8 +53,8 @@ Add `--wandb` to also log each generation's fitness to Weights & Biases (project
 setting, and the networks and `history.csv` are uploaded when training ends or stops.
 
 Games are on `maps/8x8/basesWorkers8x8.xml` by default, and `--maps`/`--map` must be 8x8 maps: the
-convolution reads 2x2 patches, so the map becomes a 4x4 grid. Opponents are `random` (the Python `RandomAgent`) or the name of a bot in `gym_microrts.microrts_ai`. The default is
-`randomBiasedAI`. `play` shows the game at 50 steps per second; set `--step-speed`
+convolution reads 2x2 patches, so the map becomes a 4x4 grid. Opponents are `random` (the Python `RandomAgent`), the name of a bot in `gym_microrts.microrts_ai`, or (training only)
+`self`. Training's default is `lightRushAI POHeavyRush POWorkerRush PORangedRush coacAI self`, weighted equally. `play` shows the game at 50 steps per second; set `--step-speed`
 to change that (lower is slower, 0 is as fast as possible), or use `--no-render` to hide the game window.
 Add `--record` to save each game as an animated GIF in `recordings/` (or `--record <dir>`), played back at
 `--record-fps` steps per second (default 20).
@@ -90,7 +90,7 @@ Add `self` to `--opponents` to also play the current elites:
 ```
 
 After every generation, the self-play pool becomes the fittest `--self-play-top` fraction of the filled cells' elites.
-The default, 0, keeps only the single fittest elite. Generation 1 plays the starting network. On each map, a network
+The default, 0.2, is the top 20%; 0 keeps only the single fittest elite. Generation 1 plays the starting network. On each map, a network
 meets one pool network picked at random, so `self` costs one game per map like any other opponent, and
 `--opponent-weights` weights it like one too. The network being scored is always player 0.
 

@@ -25,8 +25,8 @@ DEFAULT_MAPS = ["maps/8x8/basesWorkers8x8.xml",
                 "maps/8x8/basesWorkers8x8J.xml",
                 "maps/8x8/basesWorkers8x8Obstacle.xml"]
 
-DEFAULT_OPPONENT = "randomBiasedAI"
 SELF_PLAY = "self"  # Opponent name meaning "a network from the self-play pool" (the current elites)
+DEFAULT_OPPONENTS = ["lightRushAI", "POHeavyRush", "POWorkerRush", "PORangedRush", "coacAI", SELF_PLAY]
 OPPONENT_OWNER_PLANE = 12  # Observation plane that is 1 where a unit belongs to the opponent
 
 # Each progress term of the fitness adds up to PROGRESS_WEIGHT, reached at these amounts. The three together are worth

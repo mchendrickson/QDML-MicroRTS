@@ -26,7 +26,7 @@ import torch
 from evotorch.algorithms import MAPElites
 from evotorch.operators import GaussianMutation, SimulatedBinaryCrossOver
 
-from neuroevolution.evaluate import (DEFAULT_MAPS, DEFAULT_OPPONENT, SELF_PLAY, GameProblem, all_metric_names,
+from neuroevolution.evaluate import (DEFAULT_MAPS, DEFAULT_OPPONENTS, SELF_PLAY, GameProblem, all_metric_names,
                                      make_metric, make_opponent)
 from neuroevolution.network import DEFAULT_HIDDEN, ObsNetwork, network_from_params, save_network
 
@@ -36,21 +36,22 @@ CROSSOVER_ETA = 8  # Simulated binary crossover's spread: higher keeps children 
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--exp-name", default="evo", help="Name used in the run folder")
+    parser.add_argument("--exp-name", default="evoV2", help="Name used in the run folder")
     parser.add_argument("--seed", type=int, default=1, help="Seeds evolution. Games against a random bot still vary")
     parser.add_argument("--runs-dir", default="runs", help="Where run folders are written")
-    parser.add_argument("--generations", type=int, default=20)
+    parser.add_argument("--generations", type=int, default=24)
     parser.add_argument("--stdev-init", type=float, default=0.1,
                         help="Spread of the starting networks around PyTorch's initial weights, and the mutation size")
     parser.add_argument("--filters", type=int, default=4, help="Convolution filters; 16 hidden-layer inputs per filter")
     parser.add_argument("--hidden", type=int, nargs="*", default=list(DEFAULT_HIDDEN),
-                        help="Hidden layer sizes in order, e.g. --hidden 32 32 32 (none given = no hidden layer)")
-    parser.add_argument("--opponents", nargs="+", default=[DEFAULT_OPPONENT],
+                        help="Hidden layer sizes in order, e.g. --hidden 32 32 (none given = no hidden layer)")
+    parser.add_argument("--opponents", nargs="+", default=list(DEFAULT_OPPONENTS),
                         help="Opponents every network plays: \"random\" (Python RandomAgent), microrts_ai bot names, or "
-                             f"\"{SELF_PLAY}\" (self-play: a network from the current elites, see --self-play-top)")
-    parser.add_argument("--self-play-top", type=float, default=0.0,
+                             f"\"{SELF_PLAY}\" (self-play: a network from the current elites, see --self-play-top). "
+                             f"Default: {' '.join(DEFAULT_OPPONENTS)}")
+    parser.add_argument("--self-play-top", type=float, default=0.2,
                         help=f"With --opponents {SELF_PLAY}: the fraction of elites, fittest first, that make up the "
-                             "self-play pool, e.g. 0.2 for the top 20%% (default 0: only the single fittest elite)")
+                             "self-play pool (default 0.2: the top 20%%; 0 keeps only the single fittest elite)")
     parser.add_argument("--opponent-weights", type=float, nargs="+", default=None,
                         help="How much each opponent's games count toward fitness, one per opponent, e.g. 0.8 0.1 0.1 "
                              "(default: equal)")
@@ -59,8 +60,8 @@ def parse_args():
     parser.add_argument("--metrics", nargs="*", default=None,
                         help="The diversity metrics in diversity/diversity_metrics.py that make the grid's axes "
                              "(default, or --metrics with no names: every metric there)")
-    parser.add_argument("--bins", type=int, default=5, help="Bins per metric; the grid has bins ** (number of metrics) cells")
-    parser.add_argument("--num-workers", type=int, default=20,
+    parser.add_argument("--bins", type=int, default=3, help="Bins per metric; the grid has bins ** (number of metrics) cells")
+    parser.add_argument("--num-workers", type=int, default=24,
                         help="Processes playing games in parallel, each with its own JVM (0 = play in this process)")
     parser.add_argument("--wandb", action="store_true", help="Also log the run to Weights & Biases")
     parser.add_argument("--wandb-project", default="qdml-microrts-neuroevolution")
