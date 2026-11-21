@@ -1,4 +1,4 @@
-"""Train the PCGRL controller generator with DQN while it fills a MAP-Elites archive (the DQN counterpart of train.py)
+"""Train the PCGRL controller generator with DQN while it fills a MAP-Elites archive
 DQN follows CleanRL's single-file dqn.py (https://docs.cleanrl.dev/rl-algorithms/dqn/), with invalid action masking:
 exploration samples only legal edits, and both the greedy action and the TD target's max are taken over legal edits.
 Run from the repository root:
@@ -29,7 +29,7 @@ from gym_microrts import microrts_ai
 from pcgrl.archive import Archive
 from pcgrl.evaluate import DEFAULT_MAPS, EvaluatorPool
 from pcgrl.pcgrl_env import ControllerGenVecEnv
-from pcgrl.train import load_representation, log_archive, make_writer, optional_float
+from pcgrl.common import load_representation, log_archive, make_writer, optional_float, optional_int
 
 
 def parse_args():
@@ -57,11 +57,14 @@ def parse_args():
                         help="Maps every structure plays (default: basesWorkers8x8 and its variants B-J)")
     parser.add_argument("--opponents", nargs="+", default=["lightRushAI"],
                         help="microrts_ai bot names every structure plays against")
+    parser.add_argument("--maps-per-eval", type=optional_int, default=1,
+                        help="Maps drawn at random for each structure, where it plays every opponent (none = every "
+                             "map)")
     parser.add_argument("--reps", type=int, default=1, help="Games per (map, opponent)")
     parser.add_argument("--max-steps", type=int, default=1000, help="Step limit per game")
-    parser.add_argument("--min-win-rate", type=optional_float, default=0.5,
+    parser.add_argument("--min-win-rate", type=optional_float, default=None,
                         help="Win rate a controller needs to enter the archive; above it, elites are compared by how "
-                             "central they are in their cell, not by strength (none = compare by win rate)")
+                             "central they are in their cell, not by strength (default none = compare by win rate)")
     parser.add_argument("--target-win-rate", type=optional_float, default=None,
                         help="Make fitness peak at this win rate instead of rewarding the highest win rate (needs "
                              "--min-win-rate none)")
@@ -83,7 +86,7 @@ def parse_args():
                         help="Total edit steps, over all envs (ignored with --total-evaluations)")
     parser.add_argument("--save-interval", type=int, default=None,
                         help="Steps per env between saving the network, archive and evaluations, and logging SPS "
-                             "(default: 2 * --max-edits, as often as train.py saves)")
+                             "(default: 2 * --max-edits, as often as ppo.py saves)")
 
     # DQN (CleanRL defaults unless noted)
     parser.add_argument("--learning-rate", type=float, default=2.5e-4)
@@ -127,6 +130,8 @@ def parse_args():
         parser.error("--min-win-rate must be in (0, 1]")
     if args.bins < 3 or args.bins % 2 == 0:
         parser.error("--bins must be odd and at least 3")
+    if args.maps_per_eval is not None and not 1 <= args.maps_per_eval <= len(args.maps):
+        parser.error(f"--maps-per-eval must be between 1 and the number of maps ({len(args.maps)}), or none")
     if args.num_workers is None:
         args.num_workers = os.cpu_count()
     if args.save_interval is None:
@@ -209,7 +214,8 @@ def main():
 
     representation = load_representation(args.representation)
     evaluator_kwargs = dict(opponents=[getattr(microrts_ai, name) for name in args.opponents], map_paths=args.maps,
-                            reps=args.reps, max_steps=args.max_steps, target_win_rate=args.target_win_rate)
+                            reps=args.reps, max_steps=args.max_steps, target_win_rate=args.target_win_rate,
+                            maps_per_eval=args.maps_per_eval, seed=args.seed)
     evaluator = EvaluatorPool(representation, evaluator_kwargs, num_workers=args.num_workers)
     archive = Archive(evaluator.num_metrics, bins_per_dim=args.bins, min_win_rate=args.min_win_rate)
     archive_path = os.path.join(run_dir, "archive.pkl")

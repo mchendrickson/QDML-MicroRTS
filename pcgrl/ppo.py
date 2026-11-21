@@ -1,17 +1,16 @@
 """Train the PCGRL controller generator with PPO while it fills a MAP-Elites archive
-PPO follows CleanRL's single-file ppo.py (https://docs.cleanrl.dev/rl-algorithms/ppo/).
+PPO follows CleanRL's single-file ppo.py (https://docs.cleanrl.dev/rl-algorithms/ppo/), with invalid action masking.
 Run from the repository root:
 
-    .venv/bin/python -m pcgrl.train --config pcgrl/configs/default.yaml
+    .venv/bin/python -m pcgrl.ppo --config pcgrl/configs/default.yaml
     .venv/bin/tensorboard --logdir runs
-    .venv/bin/python -m pcgrl.train --config pcgrl/configs/default.yaml --logger wandb   # log to Weights & Biases
-    .venv/bin/python -m pcgrl.train --representation utility   # build utility systems instead of FSMs
+    .venv/bin/python -m pcgrl.ppo --config pcgrl/configs/default.yaml --logger wandb   # log to Weights & Biases
+    .venv/bin/python -m pcgrl.ppo --representation utility   # build utility systems instead of FSMs
 
 Writes TensorBoard or wandb logs, the settings (args.json), the generator (generator.pt), the archive (archive.pkl) and every
 evaluated structure (evaluations.pkl) to runs/<run name>/.
 """
 import argparse
-import importlib
 import json
 import os
 import pickle
@@ -25,28 +24,12 @@ import torch.nn as nn
 import torch.optim as optim
 import yaml
 from gym_microrts import microrts_ai
-from torch.utils.tensorboard import SummaryWriter
 
 from pcgrl.archive import Archive
+from pcgrl.common import REPRESENTATIONS, load_representation, log_archive, make_writer, optional_float, optional_int
 from pcgrl.evaluate import DEFAULT_MAPS, EvaluatorPool
 from pcgrl.generator import Generator
 from pcgrl.pcgrl_env import ControllerGenVecEnv
-
-# The built-in representations, by short --representation name
-REPRESENTATIONS = {
-    "fsm": "pcgrl.fsm:FSMRepresentation",
-    "utility": "pcgrl.utility:UtilityRepresentation",
-}
-
-
-def optional_float(value):
-    """A float, or None for "none"/"null" (to turn an option off from the command line)."""
-    return None if value.lower() in ("none", "null") else float(value)
-
-
-def optional_int(value):
-    """An int, or None for "none"/"null"."""
-    return None if value.lower() in ("none", "null") else int(value)
 
 
 def parse_args():
@@ -75,11 +58,14 @@ def parse_args():
                         help="Maps every structure plays (default: basesWorkers8x8 and its variants B-J)")
     parser.add_argument("--opponents", nargs="+", default=["lightRushAI"],
                         help="microrts_ai bot names every structure plays against")
+    parser.add_argument("--maps-per-eval", type=optional_int, default=1,
+                        help="Maps drawn at random for each structure, where it plays every opponent (none = every "
+                             "map)")
     parser.add_argument("--reps", type=int, default=1, help="Games per (map, opponent)")
     parser.add_argument("--max-steps", type=int, default=1000, help="Step limit per game")
-    parser.add_argument("--min-win-rate", type=optional_float, default=0.5,
+    parser.add_argument("--min-win-rate", type=optional_float, default=None,
                         help="Win rate a controller needs to enter the archive; above it, elites are compared by how "
-                             "central they are in their cell, not by strength (none = compare by win rate)")
+                             "central they are in their cell, not by strength (default none = compare by win rate)")
     parser.add_argument("--target-win-rate", type=optional_float, default=None,
                         help="Make fitness peak at this win rate instead of rewarding the highest win rate (needs "
                              "--min-win-rate none)")
@@ -134,6 +120,8 @@ def parse_args():
         parser.error("--min-win-rate must be in (0, 1]")
     if args.bins < 3 or args.bins % 2 == 0:
         parser.error("--bins must be odd and at least 3")
+    if args.maps_per_eval is not None and not 1 <= args.maps_per_eval <= len(args.maps):
+        parser.error(f"--maps-per-eval must be between 1 and the number of maps ({len(args.maps)}), or none")
     if args.num_workers is None:
         args.num_workers = os.cpu_count()
     # generator names the representation in the run name and wandb tags
@@ -146,54 +134,6 @@ def parse_args():
     else:
         parser.error(f"--representation must be one of {', '.join(REPRESENTATIONS)} or module:Class")
     return args
-
-
-def load_representation(path):
-    """Create the Representation named by "module:Class"."""
-    module, _, name = path.partition(":")
-    return getattr(importlib.import_module(module), name)()
-
-
-class WandbWriter:
-    """The part of SummaryWriter's interface train.py uses, logging to Weights & Biases instead. Each metric is
-    plotted against its own x-axis: archive_by_evals/ against evaluations, everything else against global_step."""
-
-    def __init__(self, args, run_name, run_dir):
-        import wandb
-        self.wandb = wandb
-        wandb.init(project=args.wandb_project, entity=args.wandb_entity, name=run_name, dir=run_dir,
-                   config=vars(args), tags=[args.generator])
-        wandb.define_metric("global_step")
-        wandb.define_metric("evaluations")
-        wandb.define_metric("archive_by_evals/*", step_metric="evaluations")
-        wandb.define_metric("*", step_metric="global_step")
-
-    def add_scalar(self, tag, value, step):
-        x_axis = "evaluations" if tag.startswith("archive_by_evals/") else "global_step"
-        self.wandb.log({tag: value, x_axis: step})
-
-    def add_text(self, tag, text):
-        pass  # The settings are already the run's config
-
-    def close(self):
-        self.wandb.finish()
-
-
-def make_writer(args, run_name, run_dir):
-    if args.logger == "wandb":
-        os.makedirs(run_dir, exist_ok=True)
-        return WandbWriter(args, run_name, run_dir)
-    return SummaryWriter(run_dir)
-
-
-def log_archive(writer, archive, global_step, evaluations):
-    """Log the archive against edit steps (archive/) and against evaluations (archive_by_evals/), the axis to compare
-    methods on."""
-    for name, value in (("coverage", archive.coverage), ("qd_score", archive.qd_score),
-                        ("max_fitness", archive.max_fitness)):
-        writer.add_scalar(f"archive/{name}", value, global_step)
-        writer.add_scalar(f"archive_by_evals/{name}", value, evaluations)
-    writer.add_scalar("archive/evaluations", evaluations, global_step)
 
 
 def main():
@@ -214,7 +154,8 @@ def main():
 
     representation = load_representation(args.representation)
     evaluator_kwargs = dict(opponents=[getattr(microrts_ai, name) for name in args.opponents], map_paths=args.maps,
-                            reps=args.reps, max_steps=args.max_steps, target_win_rate=args.target_win_rate)
+                            reps=args.reps, max_steps=args.max_steps, target_win_rate=args.target_win_rate,
+                            maps_per_eval=args.maps_per_eval, seed=args.seed)
     evaluator = EvaluatorPool(representation, evaluator_kwargs, num_workers=args.num_workers)
     archive = Archive(evaluator.num_metrics, bins_per_dim=args.bins, min_win_rate=args.min_win_rate)
     archive_path = os.path.join(run_dir, "archive.pkl")

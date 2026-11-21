@@ -1,10 +1,10 @@
-# Settings for pcgrl.train. Run from the repository root:
+# Settings for pcgrl.ppo. Run from the repository root:
 #
-#   .venv/bin/python -m pcgrl.train --config pcgrl/configs/default.yaml
-#   .venv/bin/python -m pcgrl.train --config pcgrl/configs/default.yaml --seed 2   # flags override the file
+#   .venv/bin/python -m pcgrl.ppo --config pcgrl/configs/default.yaml
+#   .venv/bin/python -m pcgrl.ppo --config pcgrl/configs/default.yaml --seed 2   # flags override the file
 #
 # Keys are the flag names with "_" for "-" (as in a run's args.json). Leave a key out to use its default from
-# `python -m pcgrl.train --help`. null = unset. These values match those defaults.
+# `python -m pcgrl.ppo --help`. null = unset. These values match those defaults.
 
 # Run
 exp_name: pcgrl               # Name used in the run folder
@@ -17,7 +17,7 @@ wandb_project: pcgrl          # wandb project (with logger: wandb)
 wandb_entity: null            # wandb team or user (null = your default entity)
 representation: pcgrl.fsm:FSMRepresentation  # Representation subclass to build controllers with, as module:Class
 
-# Evaluation (EvaluateIndividual): every structure plays every opponent on every map, reps times
+# Evaluation (EvaluateIndividual): every structure plays every opponent on maps_per_eval random maps, reps times
 num_workers: null             # Processes playing games in parallel (null = one per CPU core; 0 = main process)
 maps:                         # basesWorkers8x8 and variants B-J (A is identical to basesWorkers8x8)
   - maps/8x8/basesWorkers8x8.xml
@@ -30,12 +30,18 @@ maps:                         # basesWorkers8x8 and variants B-J (A is identical
   - maps/8x8/basesWorkers8x8H.xml
   - maps/8x8/basesWorkers8x8I.xml
   - maps/8x8/basesWorkers8x8J.xml
+  - maps/8x8/basesWorkers8x8Obstacle.xml
 opponents:                    # microrts_ai bot names
   - lightRushAI
+  - POHeavyRush
+  - PORangedRush
+  - workerRushAI
+  - coacAI
+maps_per_eval: 1              # Maps drawn at random for each structure (null = every map)
 reps: 1                       # Games per (map, opponent); games against a bot are deterministic, so keep 1
 max_steps: 1000               # Step limit per game
-min_win_rate: 0.5             # Win rate needed to enter the archive; above it elites are compared by how central
-                              # they are in their cell, not by strength (null = compare by win rate)
+min_win_rate: null            # null = elites are compared by win rate. A value (e.g. 0.5) is the win rate needed to
+                              # enter the archive; above it elites are compared by how central they are in their cell
 target_win_rate: null         # Make fitness peak at this win rate (only with min_win_rate: null)
 
 # MAP-Elites and the generator env
@@ -64,4 +70,4 @@ ent_coef: 0.01
 vf_coef: 0.5
 max_grad_norm: 0.5
 target_kl: null
-hidden_size: 256              # Width of the actor and critic (CleanRL: 64)
+hidden_size: 64              # Width of the actor and critic (CleanRL: 64)

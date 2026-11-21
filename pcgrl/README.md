@@ -17,7 +17,7 @@ is evaluated and offered to the archive, so training the generator *is* the MAP-
 Run from the repository root:
 
 ```
-.venv/bin/python -m pcgrl.train --num-envs 4 --total-evaluations 5000
+.venv/bin/python -m pcgrl.ppo --num-envs 4 --total-evaluations 5000
 .venv/bin/tensorboard --logdir runs
 ```
 
@@ -28,7 +28,7 @@ and `archive_by_evals/` metrics are plotted against `evaluations`.
 Smoke test (about 15 s):
 
 ```
-.venv/bin/python -m pcgrl.train --max-edits 16 --total-evaluations 40 --random-init 8
+.venv/bin/python -m pcgrl.ppo --max-edits 16 --total-evaluations 40 --random-init 8
 ```
 
 Settings can also come from a YAML file. `pcgrl/configs/default.yaml` lists every setting with its default; copy
@@ -36,7 +36,7 @@ it for an experiment and edit the copy. Flags given on the command line override
 an error:
 
 ```
-.venv/bin/python -m pcgrl.train --config pcgrl/configs/default.yaml --seed 2
+.venv/bin/python -m pcgrl.ppo --config pcgrl/configs/default.yaml --seed 2
 ```
 
 A run stops after an evaluation budget (`--total-evaluations`, default 5000) rather than a number of edit steps, so
@@ -44,7 +44,7 @@ different methods and seeds play the same number of games. A generator that lear
 get more evaluations from the same edit steps. To stop after edit steps instead:
 
 ```
-.venv/bin/python -m pcgrl.train --total-evaluations none --total-timesteps 50000
+.venv/bin/python -m pcgrl.ppo --total-evaluations none --total-timesteps 50000
 ```
 
 Each run writes to `runs/<exp-name>__<representation>__<seed>__<time>/`:
@@ -77,18 +77,20 @@ ControllerGenVecEnv ◀──fitness, descriptors── EvaluatorPool ──▶ 
    cell (50% of the time an empty one). The generator chooses masked edit actions until it picks `stop` or uses up
    `--max-edits`.
 3. **Evaluate** (lines 1–8). The finished structure is decoded into a `Controller` and played as player 0 against
-   every opponent on every map. Its win rate counts a draw as half a win. The descriptors are the diversity
-   metrics' scores, in [-1, 1].
-4. **Insert and reward** (lines 9–10). With `--min-win-rate θ` (default 0.5), a controller needs a win rate of at
-   least θ to enter the archive: the archive holds styles that are good enough, not the strongest ones. Its fitness
-   is then its *centrality*, 1 at the centre of its cell and 0 at the corners (distance in bin widths). It enters if
-   its cell is empty or it is more central than the cell's elite (a tie keeps the elite), so a stronger controller
-   never replaces one just for being stronger. With `--min-win-rate none`, fitness is the win rate, as in the paper.
-   The final reward is `−distance(descriptors, target) + 0.5·quality + 0.5·[archive improved]`, where quality is
-   `min(win rate / θ, 1)` (the win rate without θ), and each non-stop edit costs `0.01`. A structure that was
-   evaluated before (e.g. an elite submitted unchanged) gets a final reward of `−1` instead, and isn't re-offered
-   to the archive: otherwise stopping at once on a good elite earns more than editing, and the generator learns to
-   copy rather than create.
+   every opponent on one map drawn at random for it (`--maps-per-eval`; `none` = every map). A structure that was
+   evaluated before keeps its first result, so it isn't replayed on a new map. Its win rate counts a draw as half a
+   win. The descriptors are the diversity metrics' scores, in [-1, 1].
+4. **Insert and reward** (lines 9–10). By default, fitness is the win rate, as in the paper: a controller enters if
+   its cell is empty or it wins more often than the cell's elite (a tie keeps the elite). With `--min-win-rate θ`
+   (e.g. 0.5), a controller instead needs a win rate of at least θ to enter the archive: the archive holds styles
+   that are good enough, not the strongest ones. Its fitness is then its *centrality*, 1 at the centre of its cell
+   and 0 at the corners (distance in bin widths). It enters if its cell is empty or it is more central than the
+   cell's elite, so a stronger controller never replaces one just for being stronger. The final reward is
+   `−distance(descriptors, target) + 0.5·[archive improved]`, and each non-stop edit costs `0.01`. The win rate is
+   not a reward term; it only matters through the archive (entering a cell, or replacing its elite). A structure
+   that was evaluated before (e.g. an elite submitted unchanged) gets a final reward of `−1` instead, and isn't
+   re-offered to the archive: otherwise stopping at once on a good elite earns more than editing, and the generator
+   learns to copy rather than create.
 5. **PPO update.** CleanRL-style PPO with invalid-action masking.
 
 ## Files
@@ -101,8 +103,11 @@ ControllerGenVecEnv ◀──fitness, descriptors── EvaluatorPool ──▶ 
 | `evaluate.py` | `Evaluator` plays and scores one structure's games. `EvaluatorPool` plays every game as a separate task in parallel processes, with a cache. |
 | `pcgrl_env.py` | `ControllerGenVecEnv`, the vectorised generator env (gym 0.21 API, with `get_action_mask()`). |
 | `generator.py` | `Generator`, the actor-critic MLP with masked action sampling. |
-| `train.py` | Seeding, the PPO loop, logging and checkpoints. |
-| `configs/default.yaml` | Every training setting with its default, for `--config`. |
+| `ppo.py` | Train the generator with PPO: seeding, the PPO loop and checkpoints. |
+| `dqn.py` | The same with DQN instead of PPO (`QNetwork`, replay buffer). |
+| `common.py` | Shared by `ppo.py` and `dqn.py`: built-in `REPRESENTATIONS`, option types, loading a representation, TensorBoard/wandb logging. |
+| `configs/default.yaml` | Every `ppo.py` setting with its default, for `--config`. |
+| `configs/dqn.yaml` | The same for `dqn.py`. |
 
 Outside this folder:
 - `agents/controller_agent.py` executes a controller in the game. Each tick it computes `FEATURES` (9 numbers in
@@ -124,10 +129,10 @@ Outside this folder:
 ## Adding a representation
 
 Write a new `Representation` subclass in its own file (e.g. `pcgrl/decision_tree.py`) and
-select it with `--representation module:Class` (or add it to `REPRESENTATIONS` in `train.py` to give it a short name):
+select it with `--representation module:Class` (or add it to `REPRESENTATIONS` in `common.py` to give it a short name):
 
 ```
-.venv/bin/python -m pcgrl.train --representation pcgrl.decision_tree:DecisionTreeRepresentation --exp-name tree
+.venv/bin/python -m pcgrl.ppo --representation pcgrl.decision_tree:DecisionTreeRepresentation --exp-name tree
 ```
 
 The subclass must provide:
@@ -151,17 +156,18 @@ features or Intent fields belong in `agents/controller_agent.py` and are shared 
 | Flag | Default | Meaning |
 |---|---|---|
 | `--representation` | `fsm` | What to build: `fsm`, `utility`, or `module:Class`. |
-| `--maps` | `basesWorkers8x8` and variants B–J | Maps every structure plays (10 maps × 1 opponent = 10 games). Variant A is left out because it is identical to `basesWorkers8x8`. |
+| `--maps` | `basesWorkers8x8` and variants B–J | Maps to draw from. Variant A is left out because it is identical to `basesWorkers8x8`. |
+| `--maps-per-eval` | 1 | Maps drawn at random for each structure; it plays every opponent on each (1 map × 1 opponent = 1 game by default). `none` = every map. |
 | `--opponents` | `lightRushAI` | `microrts_ai` bots to play against. |
 | `--reps`, `--max-steps` | 1, 1000 | Games per (map, opponent), and the step limit per game. |
-| `--min-win-rate` | 0.5 | Win rate needed to enter the archive; above it, elites are compared by centrality. `none` = compare by win rate. |
+| `--min-win-rate` | none | none = elites are compared by win rate. A value is the win rate needed to enter the archive; above it, elites are compared by centrality. |
 | `--target-win-rate` | none | Make fitness peak at this win rate instead of the maximum (only with `--min-win-rate none`). |
 | `--bins`, `--random-init`, `--max-edits` | 5, 20, 32 | Bins per descriptor (odd; see below), random seeds, and edits per episode. |
 | `--num-envs`, `--num-workers` | 4, CPU cores | Parallel generator episodes, and processes playing games (each game is a separate task; 0 = play in the main process). |
 | `--total-evaluations`, `--snapshots` | 5000, 10 | Stop after this many structures have been evaluated (seeds included; `none` = use `--total-timesteps`), and how many archive snapshots to save over that budget. |
 | `--total-timesteps`, `--num-steps` | 50000, 2·max-edits | Total edit steps (only with `--total-evaluations none`) and the rollout length. |
 
-`python -m pcgrl.train --help` lists the full set, including the PPO hyperparameters.
+`python -m pcgrl.ppo --help` lists the full set, including the PPO hyperparameters.
 
 ## Logged metrics
 
@@ -169,7 +175,7 @@ features or Intent fields belong in `agents/controller_agent.py` and are shared 
 |---|---|
 | `archive/` | `coverage`, `qd_score`, `max_fitness`, `evaluations`, against edit steps. |
 | `archive_by_evals/` | `coverage`, `qd_score`, `max_fitness`, against the number of evaluations: the axis to compare methods and seeds on. |
-| `eval/` | Per finished structure: `fitness`, `win_rate`, `quality` (its reward term), `dist` to the target, `mean_steps`, `improved`, `repeat` (1 = evaluated before; its mean is the repeat rate). |
+| `eval/` | Per finished structure: `fitness`, `win_rate`, `dist` to the target, `mean_steps`, `improved`, `repeat` (1 = evaluated before; its mean is the repeat rate). |
 | `charts/` | Episodic return and length, learning rate, steps per second. |
 | `losses/` | PPO losses, KL, clip fraction, explained variance. |
 
