@@ -8,7 +8,7 @@ from gym_microrts import microrts_ai
 
 from agents import ControllerAgent
 from diversity import GameRecorder
-from diversity.example_metrics import EarlyEconomyVsLateEconomy, HeavyVsLight, RangedVsMelee, WorkersVsCombatants
+from diversity.diversity_metrics import EarlyEconomyVsLateEconomy, HeavyVsLight, RangedVsMelee, WorkersVsCombatants
 from main import play
 
 # Games against a bot are deterministic, so different maps (not reps) give different games: 10 maps = 10 games

@@ -87,7 +87,7 @@ class WorkersVsCombatants(Metric):
 
 
 class EarlyEconomyVsLateEconomy(Metric):
-    """ Determine whether most of the resources are made in the beginning of the game or late in the game
+    """ Determine whether most of the resources are harvested in the beginning of the game or late in the game
 
     -1 is a super early economic boom, 1 is super late rolling economy.
     """
@@ -102,66 +102,11 @@ class EarlyEconomyVsLateEconomy(Metric):
         return -((2 * percentage_first_half) - 1)
 
 
-class BarracksVsWorkers(Metric):
+class NumberOfBarracks(Metric):
+    """Generally, there are only 0-2 barracks in a game,
+    so if we make none, return -1, if we make one, return 0,
+    and if we make 2, return 1
+    """
     def score(self, trajectory):
-        workers = count_produced(trajectory, WORKER_PLANE)
         barracks = count_produced(trajectory, BARRACKS_PLANE)
-        if barracks + workers == 0:
-            return 0.0
-        return (barracks - workers) / (barracks + workers)
-
-
-class HeavyVsAllUnits(Metric):
-    """Share of the player's produced units (workers and combat units) that were heavy.
-
-    -1 = no heavy units, 1 = only heavy units, 0 = half were heavy (or no units produced).
-    """
-
-    def score(self, trajectory):
-        heavy = count_produced(trajectory, HEAVY_PLANE)
-        total = get_all_units(trajectory)
-        if total == 0:
-            return 0.0
-        return (2 * heavy - total) / total
-
-
-class LightVsAllUnits(Metric):
-    """Share of the player's produced units (workers and combat units) that were light.
-
-    -1 = no light units, 1 = only light units, 0 = half were light (or no units produced).
-    """
-
-    def score(self, trajectory):
-        light = count_produced(trajectory, LIGHT_PLANE)
-        total = get_all_units(trajectory)
-        if total == 0:
-            return 0.0
-        return (2 * light - total) / total
-
-
-class RangedVsAllUnits(Metric):
-    """Share of the player's produced units (workers and combat units) that were ranged.
-
-    -1 = no ranged units, 1 = only ranged units, 0 = half were ranged (or no units produced).
-    """
-
-    def score(self, trajectory):
-        ranged = count_produced(trajectory, RANGED_PLANE)
-        total = get_all_units(trajectory)
-        if total == 0:
-            return 0.0
-        return (2 * ranged - total) / total
-
-
-class WorkersVsAllUnits(Metric):
-    """Share of the player's produced units (workers and combat units) that were workers.
-
-    -1 = no workers, 1 = only workers, 0 = half were workers (or no units produced).
-    """
-
-    def score(self, trajectory):
-        workers = count_produced(trajectory, WORKER_PLANE)
-        total = get_all_units(trajectory)
-        if total == 0:
-            return 0.0
-        return (2 * workers - total) / total
+        return min(barracks - 1, 1)
