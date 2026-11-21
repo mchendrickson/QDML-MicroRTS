@@ -3,3 +3,6 @@ __pycache__/
 *.py[cod]
 .idea/
 runs/
+/presentation/slides
+/presentation/media
+/neuroevolution/recordings
