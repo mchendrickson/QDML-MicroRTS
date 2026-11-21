@@ -22,7 +22,7 @@ import numpy as np
 import torch
 
 from neuroevolution.algorithms import Algorithm, bin_edges, cell_bins, make_searcher
-from neuroevolution.evaluate import (DEFAULT_MAP, DEFAULT_OPPONENT, GameProblem, all_metric_names, make_metric,
+from neuroevolution.evaluate import (DEFAULT_MAPS, DEFAULT_OPPONENT, GameProblem, all_metric_names, make_metric,
                                      make_opponent)
 from neuroevolution.network import DEFAULT_HIDDEN, ObsNetwork, network_from_params, save_network
 
@@ -45,7 +45,7 @@ def parse_args():
     parser.add_argument("--opponent-weights", type=float, nargs="+", default=None,
                         help="How much each opponent's games count toward fitness, one per opponent, e.g. 0.8 0.1 0.1 "
                              "(default: equal)")
-    parser.add_argument("--maps", nargs="+", default=[DEFAULT_MAP], help="8x8 maps every network plays on")
+    parser.add_argument("--maps", nargs="+", default=DEFAULT_MAPS, help="8x8 maps every network plays on")
     parser.add_argument("--max-steps", type=int, default=2000, help="Step limit per game")
     parser.add_argument("--metrics", nargs="*", default=None,
                         help="map-elites: the diversity metrics in diversity/example_metrics.py that make the grid's axes "
