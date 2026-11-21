@@ -44,7 +44,7 @@ def latest_best_network():
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--network", default=None,
-                        help="best_network.pt or center_network.pt from a training run "
+                        help="best_network.pt or an elites/cell_*.pt network from a training run "
                              "(default: the latest run's best_network.pt, or untrained if there are no runs)")
     parser.add_argument("--opponent", nargs="+", default=DEFAULT_OPPONENTS,
                         help="One or more of \"random\" (Python RandomAgent) or a microrts_ai bot name "

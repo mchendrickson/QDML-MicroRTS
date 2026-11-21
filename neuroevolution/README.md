@@ -9,47 +9,24 @@ Evolves the weights of a fixed network with EvoTorch and plays it against baseli
 `--hidden` sets the hidden layer sizes (default `32 32 32`). EvoTorch evolves one flat vector of weights (about 7,200
 with the defaults), so the network's shape never changes.
 
-## Search algorithms
+## MAP-Elites
 
-`--algorithm` picks one; they are listed in the `Algorithm` enum in `algorithms.py`, which also sets each one up.
+Training uses MAP-Elites to search for networks that play in different styles instead of one best network. Each
+`--metrics` entry (the name of a `Metric` class in `diversity/diversity_metrics.py`; leave `--metrics` out, or give it
+no names, to use every metric defined there) is an axis of a grid, its [-1, 1] range split into `--bins` equal bins
+(default 5), so the grid has `bins ** metrics` cells. A network's metric scores come from all of its games, and pick its
+cell; its fitness decides whether it takes the cell from the network there.
 
-| `--algorithm` | Kind | What it does |
-|---|---|---|
-| `snes` (default) | distribution | Separable natural evolution strategy: one spread per weight, natural-gradient updates. |
-| `pgpe` | distribution | Policy gradients with parameter-based exploration, with the ClipUp optimiser. |
-| `cem` | distribution | Cross-entropy method: refits the Gaussian to the fittest quarter of each generation. |
-| `cmaes` | distribution | CMA-ES, separable (diagonal): a full covariance matrix is too big for thousands of weights. |
-| `ga` | population | Genetic algorithm: tournament selection, simulated binary crossover, Gaussian mutation, elitism. |
-| `cosyne` | population | Cooperative synapse neuroevolution: a GA that also shuffles single weights between networks. |
-| `map-elites` | quality-diversity | MAP-Elites: a grid over diversity-metric scores, keeping the fittest network in each cell. |
-
-Distribution-based algorithms keep a Gaussian over the weights, starting at PyTorch's initial weights with spread
-`--stdev-init`. Population-based ones keep a population of networks; their first population is sampled from that same
-Gaussian, and `--stdev-init` is also their mutation size.
-
-A generation costs `--population` networks' games, except that `ga` also scores its first population once, and
-`cosyne` scores about 1.5 times `--population` every generation. `ga` doesn't replay surviving parents' games, so with
-noisy games a lucky parent can survive on one good score.
-
-### MAP-Elites
-
-`map-elites` searches for networks that play in different styles instead of one best network. Each `--metrics` entry
-(the name of a `Metric` class in `diversity/example_metrics.py`; leave `--metrics` out, or give it no names, to use
-every metric defined there) is an axis of a grid, its [-1, 1] range split into `--bins` equal bins (default 5), so the
-grid has `bins ** metrics` cells. A network's metric scores come from all of its games, and pick its cell; its fitness
-(the same as the other algorithms') decides whether it takes the cell from the network there. Every generation, each
-cell's network is mutated with Gaussian noise of size `--stdev-init` and the children are scored, so a generation costs
-one network's games per cell (twice that in generation 1, which also scores the starting networks), and `--population`
-is ignored. Like `ga`, elites keep the score they won their cell with.
+Every generation, one child per cell is bred with genetic-algorithm operators: two parents picked by tournament (the
+fittest of 4 random elites), simulated binary crossover, then Gaussian mutation of size `--stdev-init`. The starting
+networks are sampled around PyTorch's initial weights with that same spread. A generation costs one network's games per
+cell (twice that in generation 1, which also scores the starting networks). Elites keep the score they won their cell
+with rather than replaying their games, so with noisy games a lucky network can hold a cell on one good score.
 
 ```
-.venv/Scripts/python -m neuroevolution.train --algorithm map-elites --metrics HeavyVsLight WorkersVsCombatants --bins 5
+.venv/Scripts/python -m neuroevolution.train --metrics HeavyVsLight WorkersVsCombatants --bins 5
 .venv/Scripts/python -m neuroevolution.play --network runs/<run name>/elites/cell_2_0.pt
 ```
-
-Besides `best_network.pt` (the fittest elite), the run folder gets `elites/cell_<bin of each metric>.pt`, one network per
-filled cell (bin 0 is the one nearest -1), and `archive.csv`, listing each filled cell's bins, metric scores and
-fitness. `history.csv` also records how many cells are filled and the QD score, the sum of the elites' fitness.
 
 Early networks rarely build anything, and most metrics score 0 when there's nothing to count, so expect the cells
 around 0 to fill first.
@@ -59,17 +36,17 @@ around 0 to fill first.
 Run from the repository root (on Linux/macOS use `.venv/bin/python`):
 
 ```
-.venv/Scripts/python -m neuroevolution.train --population 20 --generations 20
+.venv/Scripts/python -m neuroevolution.train --metrics HeavyVsLight WorkersVsCombatants --generations 20
 .venv/Scripts/python -m neuroevolution.play --network runs/<run name>/best_network.pt --opponent workerRushAI --games 5
 ```
 
 Each training run writes to `runs/<exp-name>__<seed>__<time>/`:
 - `args.json`, every setting the run used;
 - `history.csv`, each generation's best and average fitness and duration;
-- `best_network.pt`, the fittest network seen so far, updated during the run;
-- `center_network.pt` (distribution-based algorithms only), the centre of the search distribution after the latest
-  generation. It's never scored itself, but it averages over many networks, so it's less likely than `best_network.pt`
-  to owe its fitness to luck.
+- `history.csv` also records how many cells are filled and the QD score, the sum of the elites' fitness;
+- `best_network.pt`, the fittest elite seen so far, updated during the run;
+- `elites/cell_<bin of each metric>.pt`, one network per filled cell (bin 0 is the one nearest -1);
+- `archive.csv`, listing each filled cell's bins, metric scores and fitness.
 
 Add `--wandb` to also log each generation's fitness to Weights & Biases (project `--wandb-project`, default
 `qdml-microrts-neuroevolution`; run `wandb login` once first). The run is named after its folder, its config is every
@@ -87,9 +64,8 @@ Add `--record` to save each game as an animated GIF in `recordings/` (or `--reco
 | File | Contents |
 |---|---|
 | `network.py` | `ObsNetwork`, `ObsNetworkAgent`, `outputs_to_actions`, and saving and loading networks. |
-| `algorithms.py` | The `Algorithm` enum and `make_searcher`, which sets up each EvoTorch search algorithm. |
 | `evaluate.py` | `game_fitness`, `evaluate_params` and `GameProblem`, the EvoTorch problem that plays a generation's games in parallel. |
-| `train.py` | The training script. |
+| `train.py` | The training script: the MAP-Elites grid and searcher, logging, and the self-play pool. |
 | `play.py` | The script that plays a network against a baseline agent. |
 
 ## Fitness
@@ -113,14 +89,12 @@ Add `self` to `--opponents` to also play the current elites:
 .venv/Scripts/python -m neuroevolution.train --opponents workerRushAI lightRushAI POHeavyRush coacAI randomBiasedAI self --self-play-top 0.2
 ```
 
-After every generation, the self-play pool becomes the fittest `--self-play-top` fraction of networks: the filled cells'
-elites for `map-elites`, the latest population for the other algorithms. The default, 0, keeps only the single fittest
-network. Generation 1 plays the starting network. On each map, a network meets one pool network picked at random, so
-`self` costs one game per map like any other opponent, and `--opponent-weights` weights it like one too. The network
-being scored is always player 0.
+After every generation, the self-play pool becomes the fittest `--self-play-top` fraction of the filled cells' elites.
+The default, 0, keeps only the single fittest elite. Generation 1 plays the starting network. On each map, a network
+meets one pool network picked at random, so `self` costs one game per map like any other opponent, and
+`--opponent-weights` weights it like one too. The network being scored is always player 0.
 
-Fitness against the pool isn't stable: the pool gets stronger as evolution goes on. `ga` and `map-elites` don't replay
-old networks, so an elite keeps the score it earned against the older, usually weaker, pool it met.
+Fitness against the pool isn't stable: the pool gets stronger as evolution goes on. Elites aren't replayed, so an elite keeps the score it earned against the older, usually weaker, pool it met.
 
 ## Notes and limitations
 
@@ -128,6 +102,5 @@ old networks, so an elite keeps the score it earned against the older, usually w
   each worker a plain array of weights.
 - **All units share one set of scores.** The network sees the whole map once per step, so units only choose differently
   when different options are legal for them.
-- **Fitness is noisy.** Against a random bot, `best_network.pt` may just have been lucky; `center_network.pt` is the
-  steadier choice.
+- **Fitness is noisy.** Against a random bot, `best_network.pt` may just have been lucky.
 - **It maximises winning.** The project's target of about a 50% win rate isn't built into the fitness.

@@ -1,13 +1,16 @@
-"""Evolve ObsNetwork weights with EvoTorch by playing them against opponents. Run from the repository root:
+"""Evolve a grid of ObsNetwork play styles with MAP-Elites (EvoTorch), playing them against opponents. Run from the
+repository root:
 
-    .venv/Scripts/python -m neuroevolution.train --population 20 --generations 20
+    .venv/Scripts/python -m neuroevolution.train --metrics HeavyVsLight WorkersVsCombatants --bins 5 --generations 20
+
+MAP-Elites splits the range of each diversity metric into bins, making a grid of cells. Every generation, children are
+bred from the cells' networks with the genetic algorithm's operators (tournament selection, simulated binary crossover,
+Gaussian mutation), one per cell, the children play, and each child is offered to the cell its metric scores fall in:
+it takes the cell if the cell is empty or it is fitter than the network there.
 
 Writes the settings (args.json), each generation's fitness (history.csv), the fittest network seen so far
-(best_network.pt) and, for distribution-based algorithms, the current centre (center_network.pt) to runs/<run name>/. Play the
-result with neuroevolution.play.
-
-With --algorithm map-elites, it also writes the grid: every cell's elite network to elites/, and archive.csv listing
-each filled cell's bins, metric scores and fitness.
+(best_network.pt), every cell's elite network (elites/) and archive.csv, listing each filled cell's bins, metric scores
+and fitness, to runs/<run name>/. Play a result with neuroevolution.play.
 """
 import argparse
 import csv
@@ -20,11 +23,15 @@ import time
 
 import numpy as np
 import torch
+from evotorch.algorithms import MAPElites
+from evotorch.operators import GaussianMutation, SimulatedBinaryCrossOver
 
-from neuroevolution.algorithms import Algorithm, bin_edges, cell_bins, make_searcher
 from neuroevolution.evaluate import (DEFAULT_MAPS, DEFAULT_OPPONENT, SELF_PLAY, GameProblem, all_metric_names,
                                      make_metric, make_opponent)
 from neuroevolution.network import DEFAULT_HIDDEN, ObsNetwork, network_from_params, save_network
+
+TOURNAMENT_SIZE = 4  # Each parent is the fittest of this many random elites
+CROSSOVER_ETA = 8  # Simulated binary crossover's spread: higher keeps children closer to their parents
 
 
 def parse_args():
@@ -32,11 +39,9 @@ def parse_args():
     parser.add_argument("--exp-name", default="evo", help="Name used in the run folder")
     parser.add_argument("--seed", type=int, default=1, help="Seeds evolution. Games against a random bot still vary")
     parser.add_argument("--runs-dir", default="runs", help="Where run folders are written")
-    parser.add_argument("--algorithm", type=Algorithm, choices=list(Algorithm), default=Algorithm.GA,
-                        help="The search algorithm. " + "; ".join(f"{a}: {a.description}" for a in Algorithm))
-    parser.add_argument("--population", type=int, default=20, help="Networks per generation (not map-elites)")
     parser.add_argument("--generations", type=int, default=20)
-    parser.add_argument("--stdev-init", type=float, default=0.1, help="Initial spread of the search around its centre (ga, cosyne: mutation size)")
+    parser.add_argument("--stdev-init", type=float, default=0.1,
+                        help="Spread of the starting networks around PyTorch's initial weights, and the mutation size")
     parser.add_argument("--filters", type=int, default=4, help="Convolution filters; 16 hidden-layer inputs per filter")
     parser.add_argument("--hidden", type=int, nargs="*", default=list(DEFAULT_HIDDEN),
                         help="Hidden layer sizes in order, e.g. --hidden 32 32 32 (none given = no hidden layer)")
@@ -44,18 +49,17 @@ def parse_args():
                         help="Opponents every network plays: \"random\" (Python RandomAgent), microrts_ai bot names, or "
                              f"\"{SELF_PLAY}\" (self-play: a network from the current elites, see --self-play-top)")
     parser.add_argument("--self-play-top", type=float, default=0.0,
-                        help=f"With --opponents {SELF_PLAY}: the fraction of networks, fittest first, that make up the "
-                             "self-play pool, e.g. 0.2 for the top 20%% (default 0: only the single fittest network)")
+                        help=f"With --opponents {SELF_PLAY}: the fraction of elites, fittest first, that make up the "
+                             "self-play pool, e.g. 0.2 for the top 20%% (default 0: only the single fittest elite)")
     parser.add_argument("--opponent-weights", type=float, nargs="+", default=None,
                         help="How much each opponent's games count toward fitness, one per opponent, e.g. 0.8 0.1 0.1 "
                              "(default: equal)")
     parser.add_argument("--maps", nargs="+", default=DEFAULT_MAPS, help="8x8 maps every network plays on")
     parser.add_argument("--max-steps", type=int, default=2000, help="Step limit per game")
     parser.add_argument("--metrics", nargs="*", default=None,
-                        help="map-elites: the diversity metrics in diversity/example_metrics.py that make the grid's axes "
+                        help="The diversity metrics in diversity/diversity_metrics.py that make the grid's axes "
                              "(default, or --metrics with no names: every metric there)")
-    parser.add_argument("--bins", type=int, default=5,
-                        help="map-elites: bins per metric; the grid has bins ** (number of metrics) cells")
+    parser.add_argument("--bins", type=int, default=5, help="Bins per metric; the grid has bins ** (number of metrics) cells")
     parser.add_argument("--num-workers", type=int, default=20,
                         help="Processes playing games in parallel, each with its own JVM (0 = play in this process)")
     parser.add_argument("--wandb", action="store_true", help="Also log the run to Weights & Biases")
@@ -64,78 +68,106 @@ def parse_args():
     return parser.parse_args()
 
 
-class TrainingLog:
-    """After each generation: print its fitness, add it to history.csv, save any new best network and the centre
-    (for algorithms that have one).
+def bin_edges(num_bins):
+    """Edges splitting [-1, 1], the range of every diversity metric, into num_bins equal bins."""
+    return torch.linspace(-1.0, 1.0, num_bins + 1)
 
-    For MAP-Elites, pass metric_names and num_bins: the fitness is then the elites' (only filled cells count), history.csv
-    also gets how many cells are filled and the QD score (the sum of the elites' fitness), and the grid is saved to
-    elites/ and archive.csv.
+
+def make_feature_grid(num_metrics, num_bins):
+    """The MAP-Elites grid: tensor (num_bins ** num_metrics, num_metrics, 2) of each cell's [lower, upper] bound per
+    metric. Cells are in row-major order of their bins: cell index = sum of bin[m] * num_bins ** (num_metrics - 1 - m).
+
+    EvoTorch counts a score on a bound as inside the cell, so each upper bound is moved just below the next bin's lower
+    bound: otherwise a score on an edge (0, from a metric with nothing to count, is common) would fill two cells.
+    """
+    edges = bin_edges(num_bins)
+    upper = torch.nextafter(edges[1:], torch.tensor(float("-inf")))
+    upper[-1] = 1.0  # The top bin includes 1
+    bins = torch.stack([edges[:-1], upper], dim=1)  # (num_bins, 2)
+    index = torch.cartesian_prod(*[torch.arange(num_bins)] * num_metrics).reshape(-1, num_metrics)
+    return bins[index]  # (cells, num_metrics, 2)
+
+
+def cell_bins(cell, num_metrics, num_bins):
+    """The bin of each metric for a cell index of make_feature_grid, as a tuple."""
+    bins = []
+    for _ in range(num_metrics):
+        cell, b = divmod(cell, num_bins)
+        bins.append(b)
+    return tuple(reversed(bins))
+
+
+def make_searcher(problem, num_bins, mutation_stdev):
+    """MAP-Elites over problem.metric_names, num_bins bins each, breeding children with the GA's operators.
+
+    re_evaluate=False: each elite keeps the score it won its cell with, so a generation costs one game set per cell.
+    Generation 1 also scores the starting networks, which GameProblem samples around its init_center.
+    """
+    grid = make_feature_grid(len(problem.metric_names), num_bins)
+    return MAPElites(problem, feature_grid=grid, re_evaluate=False, operators=[
+        SimulatedBinaryCrossOver(problem, tournament_size=TOURNAMENT_SIZE, eta=CROSSOVER_ETA),
+        GaussianMutation(problem, stdev=mutation_stdev),
+    ])
+
+
+def filled_elites(searcher):
+    """(cell indices of the filled cells, all cells' weights, all cells' evals). Evals column 0 is the fitness, then one
+    column per metric. Unfilled cells hold leftovers that don't fit them, so only the filled indices count."""
+    filled = np.flatnonzero(searcher.filled.cpu().numpy())
+    values = searcher.population.values.detach().cpu().numpy()
+    evals = searcher.population.evals.detach().cpu().numpy()
+    return filled, values, evals
+
+
+class TrainingLog:
+    """After each generation: print its fitness, add it to history.csv, save any new best network, and save the grid to
+    elites/ and archive.csv. Fitness is the elites' (filled cells only); history.csv also gets how many cells are filled
+    and the QD score, the sum of the elites' fitness.
     """
 
-    def __init__(self, run_dir, network_config, wandb_run=None, metric_names=None, num_bins=None):
+    def __init__(self, run_dir, network_config, metric_names, num_bins, wandb_run=None):
         self.network_config = network_config
-        self.wandb_run = wandb_run  # Also log each generation here, if given
         self.metric_names, self.num_bins = metric_names, num_bins
+        self.wandb_run = wandb_run  # Also log each generation here, if given
         self.best_path = os.path.join(run_dir, "best_network.pt")
-        self.center_path = os.path.join(run_dir, "center_network.pt")
         self.history_path = os.path.join(run_dir, "history.csv")
         self.elites_dir = os.path.join(run_dir, "elites")
         self.archive_path = os.path.join(run_dir, "archive.csv")
         self.best_fitness = float("-inf")
-        columns = ["generation", "best_fitness", "avg_fitness", "seconds"]
-        if self.metric_names:
-            columns += ["cells_filled", "qd_score"]
-            os.makedirs(self.elites_dir)
+        os.makedirs(self.elites_dir)
         with open(self.history_path, "w", newline="") as f:
-            csv.writer(f).writerow(columns)
+            csv.writer(f).writerow(["generation", "best_fitness", "avg_fitness", "seconds", "cells_filled", "qd_score"])
 
     @property
     def saved_paths(self):
         """Every file this log writes, for uploading at the end of the run."""
-        return ([self.best_path, self.center_path, self.history_path, self.archive_path]
-                + glob.glob(os.path.join(self.elites_dir, "*.pt")))
+        return [self.best_path, self.history_path, self.archive_path] + glob.glob(os.path.join(self.elites_dir, "*.pt"))
 
     def record(self, generation, searcher, seconds):
-        status = searcher.status
-        stats = {}
-        if self.metric_names:
-            # Only filled cells hold an elite; the rest hold leftovers that don't fit them
-            filled = searcher.filled.cpu().numpy()
-            fitnesses = searcher.population.evals[:, 0].detach().cpu().numpy()
-            best = int(np.flatnonzero(filled)[np.argmax(fitnesses[filled])])
-            best_fitness, avg_fitness = float(fitnesses[best]), float(fitnesses[filled].mean())
-            best_params = searcher.population.values[best].detach().cpu().numpy()
-            stats = {"cells_filled": int(filled.sum()), "qd_score": float(fitnesses[filled].sum())}
-            extra = f", {stats['cells_filled']}/{len(filled)} cells, QD score {stats['qd_score']:.2f}"
-        else:
-            best_fitness, avg_fitness = float(status["pop_best_eval"]), float(status["mean_eval"])
-            best_params = status["pop_best"].values.detach().cpu().numpy()
-            extra = ""
-        print(f"generation {generation}: best {best_fitness:.3f}, average {avg_fitness:.3f}{extra}, {seconds:.0f}s",
+        filled, values, evals = filled_elites(searcher)
+        fitnesses = evals[filled, 0]
+        best = filled[np.argmax(fitnesses)]
+        best_fitness, avg_fitness = float(evals[best, 0]), float(fitnesses.mean())
+        stats = {"cells_filled": len(filled), "qd_score": float(fitnesses.sum())}
+        print(f"generation {generation}: best {best_fitness:.3f}, average {avg_fitness:.3f}, "
+              f"{stats['cells_filled']}/{len(values)} cells, QD score {stats['qd_score']:.2f}, {seconds:.0f}s",
               flush=True)
         with open(self.history_path, "a", newline="") as f:
             csv.writer(f).writerow([generation, best_fitness, avg_fitness, round(seconds, 1)] + list(stats.values()))
         if best_fitness > self.best_fitness:
             self.best_fitness = best_fitness
-            save_network(network_from_params(self.network_config, best_params), self.best_path, fitness=best_fitness)
-        if "center" in status:  # Where the search distribution now sits; not yet scored
-            center = status["center"].detach().cpu().numpy()
-            save_network(network_from_params(self.network_config, center), self.center_path)
-        if self.metric_names:
-            self.save_archive(searcher)
+            save_network(network_from_params(self.network_config, values[best]), self.best_path, fitness=best_fitness)
+        self.save_archive(searcher)
         if self.wandb_run is not None:
             self.wandb_run.log({"best_fitness": best_fitness, "avg_fitness": avg_fitness,
                                 "best_fitness_so_far": self.best_fitness, "seconds": seconds, **stats}, step=generation)
 
     def save_archive(self, searcher):
         """Save each filled cell's elite as elites/cell_<bin per metric>.pt, and list them in archive.csv."""
-        filled = searcher.filled.cpu().numpy()
-        values = searcher.population.values.detach().cpu().numpy()
-        evals = searcher.population.evals.detach().cpu().numpy()  # Column 0 the fitness, then one per metric
+        filled, values, evals = filled_elites(searcher)
         edges = bin_edges(self.num_bins).tolist()
         rows, kept = [], set()
-        for cell in np.flatnonzero(filled):
+        for cell in filled:
             bins = cell_bins(int(cell), len(self.metric_names), self.num_bins)
             path = os.path.join(self.elites_dir, "cell_" + "_".join(map(str, bins)) + ".pt")
             save_network(network_from_params(self.network_config, values[cell]), path, fitness=float(evals[cell, 0]))
@@ -152,22 +184,17 @@ class TrainingLog:
             writer.writerows(rows)
 
 
-def self_play_pool(searcher, top_fraction, map_elites):
-    """The weights of the fittest top_fraction of the searcher's networks (at least one), fittest first.
-
-    For MAP-Elites, only filled cells count. For the other algorithms it's the latest generation's population.
-    """
-    values = searcher.population.values.detach().cpu().numpy()
-    fitnesses = searcher.population.evals[:, 0].detach().cpu().numpy()
-    candidates = np.flatnonzero(searcher.filled.cpu().numpy()) if map_elites else np.arange(len(values))
-    ranked = candidates[np.argsort(-fitnesses[candidates])]  # Fittest first
+def self_play_pool(searcher, top_fraction):
+    """The weights of the fittest top_fraction of the filled cells' elites (at least one), fittest first."""
+    filled, values, evals = filled_elites(searcher)
+    ranked = filled[np.argsort(-evals[filled, 0])]
     count = max(1, int(round(top_fraction * len(ranked))))
     return [values[k] for k in ranked[:count]]
 
 
 def validate_args(args):
-    """Check the settings before anything starts, exiting with a message on a bad one. With map-elites and no
-    --metrics, fills in every metric."""
+    """Check the settings before anything starts, exiting with a message on a bad one. With no --metrics, fills in
+    every metric."""
     if not 0.0 <= args.self_play_top <= 1.0:
         sys.exit("--self-play-top must be between 0 and 1.")
     for name in args.opponents:
@@ -175,13 +202,12 @@ def validate_args(args):
     if args.opponent_weights is not None and (len(args.opponent_weights) != len(args.opponents)
                                               or min(args.opponent_weights) < 0 or sum(args.opponent_weights) <= 0):
         sys.exit("--opponent-weights needs one non-negative weight per opponent, with a positive total.")
-    if args.algorithm is Algorithm.MAP_ELITES:
-        if not args.metrics:  # Left out, or given with no names
-            args.metrics = all_metric_names()
-        for name in args.metrics:
-            make_metric(name)  # Stop on a misspelled metric now too
-        if args.bins < 1:
-            sys.exit("--bins must be at least 1.")
+    if not args.metrics:  # Left out, or given with no names
+        args.metrics = all_metric_names()
+    for name in args.metrics:
+        make_metric(name)  # Stop on a misspelled metric now too
+    if args.bins < 1:
+        sys.exit("--bins must be at least 1.")
 
 
 def make_run_dir(args):
@@ -207,7 +233,7 @@ def start_wandb(args, run_name, run_dir, network):
         return None
     import wandb  # Only needed with --wandb
     return wandb.init(project=args.wandb_project, entity=args.wandb_entity, name=run_name, dir=run_dir,
-                      config={**vars(args), "algorithm": str(args.algorithm), "num_params": network.num_params()})
+                      config={**vars(args), "num_params": network.num_params()})
 
 
 def finish_wandb(wandb_run, log, run_dir):
@@ -220,37 +246,32 @@ def finish_wandb(wandb_run, log, run_dir):
     wandb_run.finish()
 
 
-def evolve(args, searcher, problem, log, map_elites):
+def evolve(args, searcher, problem, log):
     """Run every generation, logging each one and, with self-play, handing its elites to the next as opponents."""
     for generation in range(1, args.generations + 1):
         start = time.monotonic()
         searcher.step()
         log.record(generation, searcher, time.monotonic() - start)
         if problem.self_play:  # The next generation plays this one's elites
-            problem.set_self_play_pool(self_play_pool(searcher, args.self_play_top, map_elites))
+            problem.set_self_play_pool(self_play_pool(searcher, args.self_play_top))
 
 
 def main():
     args = parse_args()
     validate_args(args)
-    map_elites = args.algorithm is Algorithm.MAP_ELITES
-    metric_names = args.metrics if map_elites else None
     run_name, run_dir = make_run_dir(args)
     seed_everything(args.seed)
 
     network = ObsNetwork(filters=args.filters, hidden=args.hidden)  # PyTorch's own initial weights are the start point
-    center = network.get_params()
     wandb_run = start_wandb(args, run_name, run_dir, network)
     problem = GameProblem(network.config, args.opponents, args.maps, args.max_steps, args.num_workers,
-                          init_center=center, init_stdev=args.stdev_init, seed=args.seed,
-                          opponent_weights=args.opponent_weights, metric_names=metric_names or ())
-    log = TrainingLog(run_dir, network.config, wandb_run, metric_names=metric_names, num_bins=args.bins)
-    grid = f", {args.bins ** len(args.metrics)} cells over {', '.join(args.metrics)}" if map_elites else ""
-    print(f"{network.num_params()} weights, {args.algorithm}{grid}", flush=True)
+                          init_center=network.get_params(), init_stdev=args.stdev_init, seed=args.seed,
+                          opponent_weights=args.opponent_weights, metric_names=args.metrics)
+    log = TrainingLog(run_dir, network.config, args.metrics, args.bins, wandb_run)
+    print(f"{network.num_params()} weights, map-elites, {args.bins ** len(args.metrics)} cells over "
+          f"{', '.join(args.metrics)}", flush=True)
     try:
-        searcher = make_searcher(args.algorithm, problem, args.population, args.stdev_init, torch.as_tensor(center),
-                                 num_bins=args.bins)
-        evolve(args, searcher, problem, log, map_elites)
+        evolve(args, make_searcher(problem, args.bins, args.stdev_init), problem, log)
     finally:
         problem.close()
         finish_wandb(wandb_run, log, run_dir)
