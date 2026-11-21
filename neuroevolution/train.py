@@ -165,8 +165,9 @@ def self_play_pool(searcher, top_fraction, map_elites):
     return [values[k] for k in ranked[:count]]
 
 
-def main():
-    args = parse_args()
+def validate_args(args):
+    """Check the settings before anything starts, exiting with a message on a bad one. With map-elites and no
+    --metrics, fills in every metric."""
     if not 0.0 <= args.self_play_top <= 1.0:
         sys.exit("--self-play-top must be between 0 and 1.")
     for name in args.opponents:
@@ -174,55 +175,85 @@ def main():
     if args.opponent_weights is not None and (len(args.opponent_weights) != len(args.opponents)
                                               or min(args.opponent_weights) < 0 or sum(args.opponent_weights) <= 0):
         sys.exit("--opponent-weights needs one non-negative weight per opponent, with a positive total.")
-    map_elites = args.algorithm is Algorithm.MAP_ELITES
-    if map_elites:
+    if args.algorithm is Algorithm.MAP_ELITES:
         if not args.metrics:  # Left out, or given with no names
             args.metrics = all_metric_names()
         for name in args.metrics:
             make_metric(name)  # Stop on a misspelled metric now too
         if args.bins < 1:
             sys.exit("--bins must be at least 1.")
+
+
+def make_run_dir(args):
+    """Create the run folder, save every setting to its args.json, and return (run name, run folder)."""
     run_name = f"{args.exp_name}__{args.seed}__{int(time.time())}"
     run_dir = os.path.join(args.runs_dir, run_name)
     os.makedirs(run_dir)
-    with open(os.path.join(run_dir, "args.json"), "w") as f:  # Every setting the run used
+    with open(os.path.join(run_dir, "args.json"), "w") as f:
         json.dump(vars(args), f, indent=2)
+    return run_name, run_dir
 
-    random.seed(args.seed)
-    np.random.seed(args.seed)
-    torch.manual_seed(args.seed)
+
+def seed_everything(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+
+
+def start_wandb(args, run_name, run_dir, network):
+    """The Weights & Biases run with --wandb, else None. Call before the workers start, so a failed login doesn't leave
+    them running."""
+    if not args.wandb:
+        return None
+    import wandb  # Only needed with --wandb
+    return wandb.init(project=args.wandb_project, entity=args.wandb_entity, name=run_name, dir=run_dir,
+                      config={**vars(args), "algorithm": str(args.algorithm), "num_params": network.num_params()})
+
+
+def finish_wandb(wandb_run, log, run_dir):
+    """Upload the networks and history to the W&B run (if any) and close it."""
+    if wandb_run is None:
+        return
+    for path in log.saved_paths:
+        if os.path.exists(path):
+            wandb_run.save(path, base_path=run_dir, policy="now")  # Keep the networks with the W&B run
+    wandb_run.finish()
+
+
+def evolve(args, searcher, problem, log, map_elites):
+    """Run every generation, logging each one and, with self-play, handing its elites to the next as opponents."""
+    for generation in range(1, args.generations + 1):
+        start = time.monotonic()
+        searcher.step()
+        log.record(generation, searcher, time.monotonic() - start)
+        if problem.self_play:  # The next generation plays this one's elites
+            problem.set_self_play_pool(self_play_pool(searcher, args.self_play_top, map_elites))
+
+
+def main():
+    args = parse_args()
+    validate_args(args)
+    map_elites = args.algorithm is Algorithm.MAP_ELITES
+    metric_names = args.metrics if map_elites else None
+    run_name, run_dir = make_run_dir(args)
+    seed_everything(args.seed)
 
     network = ObsNetwork(filters=args.filters, hidden=args.hidden)  # PyTorch's own initial weights are the start point
     center = network.get_params()
-    wandb_run = None
-    if args.wandb:  # Before the workers start, so a failed login doesn't leave them running
-        import wandb  # Only needed with --wandb
-        wandb_run = wandb.init(project=args.wandb_project, entity=args.wandb_entity, name=run_name, dir=run_dir,
-                               config={**vars(args), "algorithm": str(args.algorithm),
-                                       "num_params": network.num_params()})
+    wandb_run = start_wandb(args, run_name, run_dir, network)
     problem = GameProblem(network.config, args.opponents, args.maps, args.max_steps, args.num_workers,
                           init_center=center, init_stdev=args.stdev_init, seed=args.seed,
-                          opponent_weights=args.opponent_weights, metric_names=args.metrics if map_elites else ())
-    log = TrainingLog(run_dir, network.config, wandb_run, metric_names=args.metrics if map_elites else None,
-                      num_bins=args.bins)
+                          opponent_weights=args.opponent_weights, metric_names=metric_names or ())
+    log = TrainingLog(run_dir, network.config, wandb_run, metric_names=metric_names, num_bins=args.bins)
     grid = f", {args.bins ** len(args.metrics)} cells over {', '.join(args.metrics)}" if map_elites else ""
     print(f"{network.num_params()} weights, {args.algorithm}{grid}", flush=True)
     try:
         searcher = make_searcher(args.algorithm, problem, args.population, args.stdev_init, torch.as_tensor(center),
                                  num_bins=args.bins)
-        for generation in range(1, args.generations + 1):
-            start = time.monotonic()
-            searcher.step()
-            log.record(generation, searcher, time.monotonic() - start)
-            if problem.self_play:  # The next generation plays this one's elites
-                problem.set_self_play_pool(self_play_pool(searcher, args.self_play_top, map_elites))
+        evolve(args, searcher, problem, log, map_elites)
     finally:
         problem.close()
-        if wandb_run is not None:
-            for path in log.saved_paths:
-                if os.path.exists(path):
-                    wandb_run.save(path, base_path=run_dir, policy="now")  # Keep the networks with the W&B run
-            wandb_run.finish()
+        finish_wandb(wandb_run, log, run_dir)
     print(f"Best fitness {log.best_fitness:.3f}, saved to {log.best_path}")
 
 
