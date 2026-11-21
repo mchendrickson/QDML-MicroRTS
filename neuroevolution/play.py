@@ -16,40 +16,17 @@ import sys
 import numpy as np
 from PIL import Image
 
+from diversity.recorder import FrameRecorder
 from main import play
 from neuroevolution.evaluate import DEFAULT_MAPS, make_opponent
 from neuroevolution.network import ObsNetwork, ObsNetworkAgent, load_network
 
-DEFAULT_OPPONENTS = ["lightRushAI", "POHeavyRush", "POWorkerRush", "PORangedRush"]
+DEFAULT_OPPONENTS = ["lightRushAI", "POHeavyRush", "POWorkerRush", "PORangedRush", "CoacAI"]
 
 PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
 # Where training runs may be: train.py writes to runs/ under whatever directory it was started from
 RUNS_DIRS = [os.path.join(PACKAGE_DIR, "runs"), os.path.join(os.path.dirname(PACKAGE_DIR), "runs"),
              os.path.join(os.getcwd(), "runs")]
-
-
-class FrameRecorder:
-    """Pass to play(recorder=...) to keep a frame of the board after every step, then save() them as a GIF."""
-    SIZE = 320  # Frames are kept at this width and height (the game renders 640x640) to limit memory and file size
-
-    def __init__(self):
-        self.frames = []
-
-    def _grab(self, client):
-        raw = np.array(client.render(True))  # The rendered game as 640x640 BGR bytes
-        b, g, r = Image.frombytes("RGB", (640, 640), raw).split()
-        frame = Image.merge("RGB", (r, g, b)).resize((self.SIZE, self.SIZE))
-        self.frames.append(frame.quantize())  # Palette images take a third of the memory
-
-    def before_step(self, client):
-        if not self.frames:  # Also keep the board before the first move
-            self._grab(client)
-
-    def after_step(self, client):
-        self._grab(client)
-
-    def save(self, path, fps):
-        self.frames[0].save(path, save_all=True, append_images=self.frames[1:], duration=round(1000 / fps), loop=0)
 
 
 def run_label(path):

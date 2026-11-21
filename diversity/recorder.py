@@ -1,11 +1,13 @@
 """Records what both players saw and did in a game by reading the Java game state, so Java bots can be measured too."""
 import numpy as np  # Array maths for building the recorded arrays
+from PIL import Image
 from jpype.types import JArray, JInt  # Java int arrays, to receive legal-action masks from Java
 
 from diversity.metric import Trajectory  # Container for one player's recorded game
 from microrts_java import encode_unit_action, game_state  # Read the game state and convert Java actions
 
-NUM_PLANES = [5, 5, 3, 8, 6]  # One-hot sizes of the 5 observation features: hp, resources, owner, unit type, unit action
+NUM_PLANES = [5, 5, 3, 8,
+              6]  # One-hot sizes of the 5 observation features: hp, resources, owner, unit type, unit action
 MASK_SIZE = 78  # Legal-action mask length per cell (6+4+4+4+4+7+49)
 
 
@@ -28,7 +30,8 @@ class GameRecorder:
     """
 
     def __init__(self):
-        self.steps = {p: {"obs": [], "mask": [], "resources": [], "action": []} for p in (0, 1)}  # Per player, one entry per step
+        self.steps = {p: {"obs": [], "mask": [], "resources": [], "action": []} for p in
+                      (0, 1)}  # Per player, one entry per step
         self.start_time = None  # Game time when the current step began
 
     def before_step(self, client):
@@ -41,7 +44,6 @@ class GameRecorder:
             self.steps[p]["obs"].append(encode_obs(gs.getMatrixObservation(p)).reshape(self.height, self.width, -1))
             self.steps[p]["mask"].append(self._mask(client, gs, p))
             self.steps[p]["resources"].append(gs.getPlayer(p).getResources())  # Resources
-
 
     def after_step(self, client):
         """Called by play() just after each step: record the actions each player's units started this step."""
@@ -79,3 +81,27 @@ class GameRecorder:
                 UnitAction.getValidActionArray(unit, gs, utt, cell_mask, client.maxAttackRadius, 0)
                 mask[unit.getY() * self.width + unit.getX()] = np.array(cell_mask, dtype=bool)
         return mask
+
+
+class FrameRecorder:
+    """Pass to play(recorder=...) to keep a frame of the board after every step, then save() them as a GIF."""
+    SIZE = 640  # Frames are kept at this width and height (the game renders 640x640) to limit memory and file size
+
+    def __init__(self):
+        self.frames = []
+
+    def _grab(self, client):
+        raw = np.array(client.render(True))  # The rendered game as 640x640 BGR bytes
+        b, g, r = Image.frombytes("RGB", (self.SIZE, self.SIZE), raw).split()
+        frame = Image.merge("RGB", (r, g, b)).resize((self.SIZE, self.SIZE))
+        self.frames.append(frame.quantize())  # Palette images take a third of the memory
+
+    def before_step(self, client):
+        if not self.frames:  # Also keep the board before the first move
+            self._grab(client)
+
+    def after_step(self, client):
+        self._grab(client)
+
+    def save(self, path, fps):
+        self.frames[0].save(path, save_all=True, append_images=self.frames[1:], duration=round(1000 / fps), loop=0)
