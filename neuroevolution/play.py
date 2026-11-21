@@ -10,13 +10,14 @@ if there are no runs. With --record, each game is also saved as an animated GIF.
 import argparse
 import glob
 import os
+import random
 import sys
 
 import numpy as np
 from PIL import Image
 
 from main import play
-from neuroevolution.evaluate import DEFAULT_MAP, make_opponent
+from neuroevolution.evaluate import DEFAULT_MAPS, make_opponent
 from neuroevolution.network import ObsNetwork, ObsNetworkAgent, load_network
 
 DEFAULT_OPPONENTS = ["lightRushAI", "POHeavyRush", "POWorkerRush", "PORangedRush"]
@@ -75,7 +76,7 @@ def parse_args():
                         help="One or more of \"random\" (Python RandomAgent) or a microrts_ai bot name "
                              f"(default: {' '.join(DEFAULT_OPPONENTS)})")
     parser.add_argument("--games", type=int, default=1, help="Games against each opponent")
-    parser.add_argument("--map", default=DEFAULT_MAP, help="An 8x8 map")
+    parser.add_argument("--map", default=random.choice(DEFAULT_MAPS), help="An 8x8 map")
     parser.add_argument("--max-steps", type=int, default=2000, help="Step limit per game")
     parser.add_argument("--no-render", dest="render", action="store_false", help="Don't show the game window")
     parser.add_argument("--step-speed", type=float, default=50.0,

@@ -8,13 +8,23 @@ from evotorch import Problem
 from gym_microrts import microrts_ai
 
 from agents import RandomAgent
-from diversity import GameRecorder, Metric
-from diversity import example_metrics
-from diversity.example_metrics import get_all_units, resources_generated
+from diversity import GameRecorder, Metric, diversity_metrics
+from diversity.diversity_metrics import get_all_units, resources_generated
 from main import play
 from neuroevolution.network import ObsNetwork, ObsNetworkAgent, network_from_params
 
-DEFAULT_MAP = "maps/8x8/basesWorkers8x8.xml"  # The network expects an 8x8 map
+DEFAULT_MAPS = ["maps/8x8/basesWorkers8x8.xml",
+                "maps/8x8/basesWorkers8x8B.xml",
+                "maps/8x8/basesWorkers8x8C.xml",
+                "maps/8x8/basesWorkers8x8D.xml",
+                "maps/8x8/basesWorkers8x8E.xml",
+                "maps/8x8/basesWorkers8x8F.xml",
+                "maps/8x8/basesWorkers8x8G.xml",
+                "maps/8x8/basesWorkers8x8H.xml",
+                "maps/8x8/basesWorkers8x8I.xml",
+                "maps/8x8/basesWorkers8x8J.xml",
+                "maps/8x8/basesWorkers8x8Obstacle.xml"]
+
 DEFAULT_OPPONENT = "randomBiasedAI"
 OPPONENT_OWNER_PLANE = 12  # Observation plane that is 1 where a unit belongs to the opponent
 
@@ -38,15 +48,15 @@ def make_opponent(name, seed=0):
 
 def all_metric_names():
     """Names of every Metric subclass defined in diversity.example_metrics, in the order they're defined there."""
-    return [name for name, cls in vars(example_metrics).items()
-            if isinstance(cls, type) and issubclass(cls, Metric) and cls.__module__ == example_metrics.__name__]
+    return [name for name, cls in vars(diversity_metrics).items()
+            if isinstance(cls, type) and issubclass(cls, Metric) and cls.__module__ == diversity_metrics.__name__]
 
 
 def make_metric(name):
     """The metric called name: a Metric subclass in diversity.example_metrics, e.g. "HeavyVsLight"."""
     if name not in all_metric_names():
         raise ValueError(f"Unknown metric {name!r}: expected one of {', '.join(all_metric_names())}.")
-    return getattr(example_metrics, name)()
+    return getattr(diversity_metrics, name)()
 
 
 def opponent_units_lost(trajectory):
