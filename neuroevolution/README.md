@@ -105,6 +105,23 @@ result (win 1, draw 0.5, loss 0) + 0.1 · (resources gathered / 20 + units produ
 Each of the three progress terms is capped at 1, so they add at most 0.3 and a better result always beats more
 progress.
 
+### Self-play
+
+Add `self` to `--opponents` to also play the current elites:
+
+```
+.venv/Scripts/python -m neuroevolution.train --opponents workerRushAI lightRushAI POHeavyRush coacAI randomBiasedAI self --self-play-top 0.2
+```
+
+After every generation, the self-play pool becomes the fittest `--self-play-top` fraction of networks: the filled cells'
+elites for `map-elites`, the latest population for the other algorithms. The default, 0, keeps only the single fittest
+network. Generation 1 plays the starting network. On each map, a network meets one pool network picked at random, so
+`self` costs one game per map like any other opponent, and `--opponent-weights` weights it like one too. The network
+being scored is always player 0.
+
+Fitness against the pool isn't stable: the pool gets stronger as evolution goes on. `ga` and `map-elites` don't replay
+old networks, so an elite keeps the score it earned against the older, usually weaker, pool it met.
+
 ## Notes and limitations
 
 - **Games run in a process pool, not EvoTorch's ray actors.** Each process can host only one JVM. `GameProblem` sends

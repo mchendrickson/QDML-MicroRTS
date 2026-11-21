@@ -26,6 +26,7 @@ DEFAULT_MAPS = ["maps/8x8/basesWorkers8x8.xml",
                 "maps/8x8/basesWorkers8x8Obstacle.xml"]
 
 DEFAULT_OPPONENT = "randomBiasedAI"
+SELF_PLAY = "self"  # Opponent name meaning "a network from the self-play pool" (the current elites)
 OPPONENT_OWNER_PLANE = 12  # Observation plane that is 1 where a unit belongs to the opponent
 
 # Each progress term of the fitness adds up to PROGRESS_WEIGHT, reached at these amounts. The three together are worth
@@ -37,7 +38,13 @@ KILLS_SCALE = 10
 
 
 def make_opponent(name, seed=0):
-    """The opponent called name: "random" (Python RandomAgent), or the name of a Java bot in microrts_ai."""
+    """The opponent called name: "random" (Python RandomAgent), or the name of a Java bot in microrts_ai.
+
+    SELF_PLAY ("self") is also a valid opponent name, but its network comes from the self-play pool, so it isn't built
+    here: this returns None for it.
+    """
+    if name == SELF_PLAY:
+        return None
     if name == "random":
         return RandomAgent(seed=seed)
     bot = getattr(microrts_ai, name, None)
@@ -78,9 +85,13 @@ def game_fitness(trajectory):
     return result + PROGRESS_WEIGHT * progress
 
 
-def evaluate_params(params, config, opponents, map_paths, max_steps, opponent_weights=None, metric_names=()):
+def evaluate_params(params, self_play_params=None, *, config, opponents, map_paths, max_steps, opponent_weights=None,
+                    metric_names=()):
     """Fitness of the network with this config and weights: its game_fitness over every (map, opponent) pair, averaged
     over maps and weighted over opponents by opponent_weights (one per opponent; None = equal weights).
+
+    self_play_params: needed when opponents includes SELF_PLAY. One weight vector per map: the self-play opponent the
+                      network meets on that map (picked from the self-play pool by GameProblem).
 
     With metric_names, returns (fitness, features) instead: features holds one score in [-1, 1] per metric, each the
     metric's score_games over all of the network's games.
@@ -90,8 +101,12 @@ def evaluate_params(params, config, opponents, map_paths, max_steps, opponent_we
     trajectories = []  # The network's side of every game
     for i, map_path in enumerate(map_paths):
         for j, name in enumerate(opponents):
+            if name == SELF_PLAY:
+                opponent = ObsNetworkAgent(network_from_params(config, self_play_params[i]))
+            else:
+                opponent = make_opponent(name)
             recorder = GameRecorder()
-            winner = play(agent, make_opponent(name), map_path=map_path, max_steps=max_steps, render=False,
+            winner = play(agent, opponent, map_path=map_path, max_steps=max_steps, render=False,
                           verbose=False, recorder=recorder)
             trajectories.append(recorder.trajectories(winner)[0])
             fitnesses[i, j] = game_fitness(trajectories[-1])
@@ -117,6 +132,10 @@ class GameProblem(Problem):
 
     metric_names: diversity metrics (in diversity.example_metrics) to score each network with as well, for MAP-Elites.
                   Their scores go in each solution's eval data, after the fitness, in this order.
+
+    Self-play: when opponents includes SELF_PLAY, each network meets one network from self.self_play_pool per map,
+    picked at random. The pool starts as just init_center; train.py replaces it with the current elites after every
+    generation (set_self_play_pool).
     """
 
     def __init__(self, network_config, opponents, map_paths, max_steps, num_workers, init_center, init_stdev,
@@ -128,6 +147,10 @@ class GameProblem(Problem):
                                max_steps=max_steps, opponent_weights=opponent_weights,
                                metric_names=tuple(metric_names))  # Module-level, so it can go to workers
         self.metric_names = list(metric_names)
+        self.self_play = SELF_PLAY in opponents
+        self.num_maps = len(map_paths)
+        self.self_play_pool = [np.asarray(init_center, dtype=np.float32)]  # Until the first generation has elites
+        self.self_play_rng = np.random.default_rng(seed)  # Picks each network's self-play opponents
         super().__init__("max", solution_length=ObsNetwork(**network_config).num_params(), dtype=torch.float32,
                          seed=seed, eval_data_length=len(self.metric_names))
         # "spawn" starts each worker fresh, so no JVM state is copied from this process
@@ -139,12 +162,27 @@ class GameProblem(Problem):
         values.normal_(generator=self.generator)  # The problem's seeded random generator
         values.mul_(self.init_stdev).add_(self.init_center)
 
+    def set_self_play_pool(self, pool):
+        """Replace the self-play pool: a list of weight vectors, the networks later batches play as SELF_PLAY."""
+        if len(pool) == 0:
+            raise ValueError("The self-play pool needs at least one network.")
+        self.self_play_pool = [np.asarray(p, dtype=np.float32) for p in pool]
+
+    def _self_play_opponents(self):
+        """One self-play opponent per map for one network, drawn from the pool with replacement (None without
+        self-play)."""
+        if not self.self_play:
+            return None
+        picks = self.self_play_rng.integers(len(self.self_play_pool), size=self.num_maps)
+        return [self.self_play_pool[k] for k in picks]
+
     def _evaluate_batch(self, batch):
         params = [row for row in batch.values.detach().cpu().numpy()]
+        jobs = [(p, self._self_play_opponents()) for p in params]
         if self.pool is None:
-            fitnesses = [self.fitness(p) for p in params]
+            fitnesses = [self.fitness(*job) for job in jobs]
         else:
-            fitnesses = self.pool.map(self.fitness, params, chunksize=1)  # Results come back in the order of params
+            fitnesses = self.pool.starmap(self.fitness, jobs, chunksize=1)  # Results come back in the order of jobs
         if not self.metric_names:
             batch.set_evals(torch.tensor(fitnesses, dtype=torch.float32))
             return

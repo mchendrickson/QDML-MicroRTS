@@ -15,7 +15,7 @@ import sys
 
 from diversity.recorder import FrameRecorder
 from main import play
-from neuroevolution.evaluate import DEFAULT_MAPS, make_opponent
+from neuroevolution.evaluate import DEFAULT_MAPS, SELF_PLAY, make_opponent
 from neuroevolution.network import ObsNetwork, ObsNetworkAgent, load_network
 
 DEFAULT_OPPONENTS = ["lightRushAI", "POHeavyRush", "POWorkerRush", "PORangedRush", "CoacAI"]
@@ -64,6 +64,8 @@ def parse_args():
 def main():
     args = parse_args()
     for name in args.opponent:
+        if name == SELF_PLAY:
+            sys.exit(f"--opponent {SELF_PLAY} only works in training; to play two networks, use main.play().")
         make_opponent(name)  # Stop on a misspelled opponent before loading anything else
     network_path = args.network or latest_best_network()
     if network_path:

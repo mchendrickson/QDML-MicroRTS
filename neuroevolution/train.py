@@ -22,8 +22,8 @@ import numpy as np
 import torch
 
 from neuroevolution.algorithms import Algorithm, bin_edges, cell_bins, make_searcher
-from neuroevolution.evaluate import (DEFAULT_MAPS, DEFAULT_OPPONENT, GameProblem, all_metric_names, make_metric,
-                                     make_opponent)
+from neuroevolution.evaluate import (DEFAULT_MAPS, DEFAULT_OPPONENT, SELF_PLAY, GameProblem, all_metric_names,
+                                     make_metric, make_opponent)
 from neuroevolution.network import DEFAULT_HIDDEN, ObsNetwork, network_from_params, save_network
 
 
@@ -41,7 +41,11 @@ def parse_args():
     parser.add_argument("--hidden", type=int, nargs="*", default=list(DEFAULT_HIDDEN),
                         help="Hidden layer sizes in order, e.g. --hidden 32 32 32 (none given = no hidden layer)")
     parser.add_argument("--opponents", nargs="+", default=[DEFAULT_OPPONENT],
-                        help="Opponents every network plays: \"random\" (Python RandomAgent) or microrts_ai bot names")
+                        help="Opponents every network plays: \"random\" (Python RandomAgent), microrts_ai bot names, or "
+                             f"\"{SELF_PLAY}\" (self-play: a network from the current elites, see --self-play-top)")
+    parser.add_argument("--self-play-top", type=float, default=0.0,
+                        help=f"With --opponents {SELF_PLAY}: the fraction of networks, fittest first, that make up the "
+                             "self-play pool, e.g. 0.2 for the top 20%% (default 0: only the single fittest network)")
     parser.add_argument("--opponent-weights", type=float, nargs="+", default=None,
                         help="How much each opponent's games count toward fitness, one per opponent, e.g. 0.8 0.1 0.1 "
                              "(default: equal)")
@@ -148,8 +152,23 @@ class TrainingLog:
             writer.writerows(rows)
 
 
+def self_play_pool(searcher, top_fraction, map_elites):
+    """The weights of the fittest top_fraction of the searcher's networks (at least one), fittest first.
+
+    For MAP-Elites, only filled cells count. For the other algorithms it's the latest generation's population.
+    """
+    values = searcher.population.values.detach().cpu().numpy()
+    fitnesses = searcher.population.evals[:, 0].detach().cpu().numpy()
+    candidates = np.flatnonzero(searcher.filled.cpu().numpy()) if map_elites else np.arange(len(values))
+    ranked = candidates[np.argsort(-fitnesses[candidates])]  # Fittest first
+    count = max(1, int(round(top_fraction * len(ranked))))
+    return [values[k] for k in ranked[:count]]
+
+
 def main():
     args = parse_args()
+    if not 0.0 <= args.self_play_top <= 1.0:
+        sys.exit("--self-play-top must be between 0 and 1.")
     for name in args.opponents:
         make_opponent(name)  # Stop on a misspelled opponent now, not after the workers have started
     if args.opponent_weights is not None and (len(args.opponent_weights) != len(args.opponents)
@@ -195,6 +214,8 @@ def main():
             start = time.monotonic()
             searcher.step()
             log.record(generation, searcher, time.monotonic() - start)
+            if problem.self_play:  # The next generation plays this one's elites
+                problem.set_self_play_pool(self_play_pool(searcher, args.self_play_top, map_elites))
     finally:
         problem.close()
         if wandb_run is not None:
