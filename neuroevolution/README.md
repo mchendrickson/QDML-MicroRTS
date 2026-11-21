@@ -17,11 +17,12 @@ no names, to use every metric defined there) is an axis of a grid, its [-1, 1] r
 (default 5), so the grid has `bins ** metrics` cells. A network's metric scores come from all of its games, and pick its
 cell; its fitness decides whether it takes the cell from the network there.
 
-Every generation, one child per cell is bred with genetic-algorithm operators: two parents picked by tournament (the
-fittest of 4 random elites), simulated binary crossover, then Gaussian mutation of size `--stdev-init`. The starting
-networks are sampled around PyTorch's initial weights with that same spread. A generation costs one network's games per
-cell (twice that in generation 1, which also scores the starting networks). Elites keep the score they won their cell
-with rather than replaying their games, so with noisy games a lucky network can hold a cell on one good score.
+Every generation, `--children` children (default 24; must be even) are bred with genetic-algorithm operators: two
+parents picked by tournament (the fittest of 4 random elites), simulated binary crossover, then Gaussian mutation of size
+`--stdev-init`. A generation costs `--children` networks' games; a multiple of `--num-workers` keeps every worker busy.
+Generation 1 also scores the starting networks, one per cell (243 with 3 bins over 5 metrics), sampled around PyTorch's
+initial weights with that same spread. Elites keep the score they won their cell with rather than replaying their games,
+so with noisy games a lucky network can hold a cell on one good score.
 
 ```
 .venv/Scripts/python -m neuroevolution.train --metrics HeavyVsLight WorkersVsCombatants --bins 5
@@ -52,7 +53,7 @@ Add `--wandb` to also log each generation's fitness to Weights & Biases (project
 `qdml-microrts-neuroevolution`; run `wandb login` once first). The run is named after its folder, its config is every
 setting, and the networks and `history.csv` are uploaded when training ends or stops.
 
-Games are on `maps/8x8/basesWorkers8x8.xml` by default, and `--maps`/`--map` must be 8x8 maps: the
+Training draws its maps from the 11 `maps/8x8/basesWorkers8x8*.xml` maps by default, and `--maps`/`--map` must be 8x8 maps: the
 convolution reads 2x2 patches, so the map becomes a 4x4 grid. Opponents are `random` (the Python `RandomAgent`), the name of a bot in `gym_microrts.microrts_ai`, or (training only)
 `self`. Training's default is `lightRushAI POHeavyRush POWorkerRush PORangedRush coacAI self`, weighted equally. `play` shows the game at 50 steps per second; set `--step-speed`
 to change that (lower is slower, 0 is as fast as possible), or use `--no-render` to hide the game window.
@@ -70,7 +71,8 @@ Add `--record` to save each game as an animated GIF in `recordings/` (or `--reco
 
 ## Fitness
 
-A network plays every opponent on every map. Its fitness averages over maps and is weighted over opponents by
+A network plays every opponent on `--maps-per-network` maps (default 3), drawn at random from `--maps` for each network
+without repeats; 0 plays them all. Its fitness averages over maps and is weighted over opponents by
 `--opponent-weights` (equal by default; `--opponents lightRushAI POHeavyRush coacAI --opponent-weights 0.8 0.1 0.1`
 makes `lightRushAI` count for 80%). Each game scores:
 

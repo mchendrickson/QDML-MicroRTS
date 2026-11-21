@@ -85,17 +85,18 @@ def game_fitness(trajectory):
     return result + PROGRESS_WEIGHT * progress
 
 
-def evaluate_params(params, self_play_params=None, *, config, opponents, map_paths, max_steps, metric_names,
+def evaluate_params(params, map_paths, self_play_params=None, *, config, opponents, max_steps, metric_names,
                     opponent_weights=None):
-    """Score the network with this config and weights. Returns (fitness, features).
+    """Score the network with this config and weights on map_paths. Returns (fitness, features).
 
     fitness:  its game_fitness over every (map, opponent) pair, averaged over maps and weighted over opponents by
               opponent_weights (one per opponent; None = equal weights).
     features: one score in [-1, 1] per name in metric_names, each the metric's score_games over all of the network's
               games.
 
-    self_play_params: needed when opponents includes SELF_PLAY. One weight vector per map: the self-play opponent the
-                      network meets on that map (picked from the self-play pool by GameProblem).
+    map_paths:        the maps this network plays (GameProblem samples them per network).
+    self_play_params: needed when opponents includes SELF_PLAY. One weight vector per map in map_paths: the self-play
+                      opponent the network meets on that map (picked from the self-play pool by GameProblem).
     """
     agent = ObsNetworkAgent(network_from_params(config, params))
     fitnesses = np.zeros((len(map_paths), len(opponents)))
@@ -132,26 +133,32 @@ class GameProblem(Problem):
     metric_names: the diversity metrics (in diversity.diversity_metrics) every network is also scored with, at least
                   one. Their scores go in each solution's eval data, after the fitness, in this order.
 
+    Maps: each network plays maps_per_network maps drawn at random (without repeats) from map_paths; None plays them
+    all. Every opponent plays on the same maps.
+
     Self-play: when opponents includes SELF_PLAY, each network meets one network from self.self_play_pool per map,
     picked at random. The pool starts as just init_center; train.py replaces it with the current elites after every
     generation (set_self_play_pool).
     """
 
     def __init__(self, network_config, opponents, map_paths, max_steps, num_workers, init_center, init_stdev,
-                 metric_names, seed=None, opponent_weights=None):
+                 metric_names, seed=None, opponent_weights=None, maps_per_network=None):
         if not metric_names:
             raise ValueError("GameProblem needs at least one metric name.")
+        if maps_per_network is not None and not 1 <= maps_per_network <= len(map_paths):
+            raise ValueError(f"maps_per_network must be between 1 and {len(map_paths)}, got {maps_per_network}.")
         self.network_config = network_config
         self.init_center = torch.as_tensor(init_center, dtype=torch.float32)
         self.init_stdev = init_stdev
-        self.fitness = partial(evaluate_params, config=network_config, opponents=opponents, map_paths=map_paths,
-                               max_steps=max_steps, opponent_weights=opponent_weights,
+        self.fitness = partial(evaluate_params, config=network_config, opponents=opponents, max_steps=max_steps,
+                               opponent_weights=opponent_weights,
                                metric_names=tuple(metric_names))  # Module-level, so it can go to workers
         self.metric_names = list(metric_names)
         self.self_play = SELF_PLAY in opponents
-        self.num_maps = len(map_paths)
+        self.map_paths = list(map_paths)
+        self.maps_per_network = maps_per_network or len(self.map_paths)
         self.self_play_pool = [np.asarray(init_center, dtype=np.float32)]  # Until the first generation has elites
-        self.self_play_rng = np.random.default_rng(seed)  # Picks each network's self-play opponents
+        self.rng = np.random.default_rng(seed)  # Picks each network's maps and self-play opponents
         super().__init__("max", solution_length=ObsNetwork(**network_config).num_params(), dtype=torch.float32,
                          seed=seed, eval_data_length=len(self.metric_names))
         # "spawn" starts each worker fresh, so no JVM state is copied from this process
@@ -169,17 +176,18 @@ class GameProblem(Problem):
             raise ValueError("The self-play pool needs at least one network.")
         self.self_play_pool = [np.asarray(p, dtype=np.float32) for p in pool]
 
-    def _self_play_opponents(self):
-        """One self-play opponent per map for one network, drawn from the pool with replacement (None without
-        self-play)."""
-        if not self.self_play:
-            return None
-        picks = self.self_play_rng.integers(len(self.self_play_pool), size=self.num_maps)
-        return [self.self_play_pool[k] for k in picks]
+    def _job(self, params):
+        """The arguments for scoring one network: (params, its maps, its self-play opponent on each map or None)."""
+        picks = self.rng.choice(len(self.map_paths), size=self.maps_per_network, replace=False)
+        maps = [self.map_paths[k] for k in sorted(picks)]
+        opponents = None
+        if self.self_play:  # Drawn from the pool with replacement
+            opponents = [self.self_play_pool[k] for k in self.rng.integers(len(self.self_play_pool), size=len(maps))]
+        return params, maps, opponents
 
     def _evaluate_batch(self, batch):
         params = [row for row in batch.values.detach().cpu().numpy()]
-        jobs = [(p, self._self_play_opponents()) for p in params]
+        jobs = [self._job(p) for p in params]
         if self.pool is None:
             results = [self.fitness(*job) for job in jobs]
         else:

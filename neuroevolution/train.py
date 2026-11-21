@@ -5,7 +5,7 @@ repository root:
 
 MAP-Elites splits the range of each diversity metric into bins, making a grid of cells. Every generation, children are
 bred from the cells' networks with the genetic algorithm's operators (tournament selection, simulated binary crossover,
-Gaussian mutation), one per cell, the children play, and each child is offered to the cell its metric scores fall in:
+Gaussian mutation), --children of them, the children play, and each child is offered to the cell its metric scores fall in:
 it takes the cell if the cell is empty or it is fitter than the network there.
 
 Writes the settings (args.json), each generation's fitness (history.csv), the fittest network seen so far
@@ -39,7 +39,10 @@ def parse_args():
     parser.add_argument("--exp-name", default="evoV2", help="Name used in the run folder")
     parser.add_argument("--seed", type=int, default=1, help="Seeds evolution. Games against a random bot still vary")
     parser.add_argument("--runs-dir", default="runs", help="Where run folders are written")
-    parser.add_argument("--generations", type=int, default=24)
+    parser.add_argument("--generations", type=int, default=50)
+    parser.add_argument("--children", type=int, default=24,
+                        help="Children bred and scored per generation; must be even. A multiple of --num-workers keeps "
+                             "every worker busy (generation 1 also scores one starting network per cell)")
     parser.add_argument("--stdev-init", type=float, default=0.1,
                         help="Spread of the starting networks around PyTorch's initial weights, and the mutation size")
     parser.add_argument("--filters", type=int, default=4, help="Convolution filters; 16 hidden-layer inputs per filter")
@@ -55,7 +58,10 @@ def parse_args():
     parser.add_argument("--opponent-weights", type=float, nargs="+", default=None,
                         help="How much each opponent's games count toward fitness, one per opponent, e.g. 0.8 0.1 0.1 "
                              "(default: equal)")
-    parser.add_argument("--maps", nargs="+", default=DEFAULT_MAPS, help="8x8 maps every network plays on")
+    parser.add_argument("--maps", nargs="+", default=DEFAULT_MAPS, help="8x8 maps networks play on")
+    parser.add_argument("--maps-per-network", type=int, default=2,
+                        help="How many of --maps each network plays, picked at random per network (0, or more than there "
+                             "are maps: all of them)")
     parser.add_argument("--max-steps", type=int, default=2000, help="Step limit per game")
     parser.add_argument("--metrics", nargs="*", default=None,
                         help="The diversity metrics in diversity/diversity_metrics.py that make the grid's axes "
@@ -98,15 +104,18 @@ def cell_bins(cell, num_metrics, num_bins):
     return tuple(reversed(bins))
 
 
-def make_searcher(problem, num_bins, mutation_stdev):
-    """MAP-Elites over problem.metric_names, num_bins bins each, breeding children with the GA's operators.
+def make_searcher(problem, num_bins, mutation_stdev, num_children):
+    """MAP-Elites over problem.metric_names, num_bins bins each, breeding num_children children (an even number) per
+    generation with the GA's operators.
 
-    re_evaluate=False: each elite keeps the score it won its cell with, so a generation costs one game set per cell.
-    Generation 1 also scores the starting networks, which GameProblem samples around its init_center.
+    re_evaluate=False: each elite keeps the score it won its cell with, so a generation costs num_children networks'
+    games. Generation 1 also scores the starting networks, one per cell, which GameProblem samples around its
+    init_center.
     """
     grid = make_feature_grid(len(problem.metric_names), num_bins)
     return MAPElites(problem, feature_grid=grid, re_evaluate=False, operators=[
-        SimulatedBinaryCrossOver(problem, tournament_size=TOURNAMENT_SIZE, eta=CROSSOVER_ETA),
+        SimulatedBinaryCrossOver(problem, tournament_size=TOURNAMENT_SIZE, eta=CROSSOVER_ETA,
+                                 num_children=num_children),
         GaussianMutation(problem, stdev=mutation_stdev),
     ])
 
@@ -207,8 +216,14 @@ def validate_args(args):
         args.metrics = all_metric_names()
     for name in args.metrics:
         make_metric(name)  # Stop on a misspelled metric now too
+    if args.children < 2 or args.children % 2:
+        sys.exit("--children must be an even number, at least 2 (crossover makes children in pairs).")
     if args.bins < 1:
         sys.exit("--bins must be at least 1.")
+    if args.maps_per_network < 0:
+        sys.exit("--maps-per-network must be at least 0 (0 = all maps).")
+    if args.maps_per_network == 0 or args.maps_per_network > len(args.maps):
+        args.maps_per_network = len(args.maps)
 
 
 def make_run_dir(args):
@@ -267,12 +282,13 @@ def main():
     wandb_run = start_wandb(args, run_name, run_dir, network)
     problem = GameProblem(network.config, args.opponents, args.maps, args.max_steps, args.num_workers,
                           init_center=network.get_params(), init_stdev=args.stdev_init, seed=args.seed,
-                          opponent_weights=args.opponent_weights, metric_names=args.metrics)
+                          opponent_weights=args.opponent_weights, metric_names=args.metrics,
+                          maps_per_network=args.maps_per_network)
     log = TrainingLog(run_dir, network.config, args.metrics, args.bins, wandb_run)
     print(f"{network.num_params()} weights, map-elites, {args.bins ** len(args.metrics)} cells over "
           f"{', '.join(args.metrics)}", flush=True)
     try:
-        evolve(args, make_searcher(problem, args.bins, args.stdev_init), problem, log)
+        evolve(args, make_searcher(problem, args.bins, args.stdev_init, args.children), problem, log)
     finally:
         problem.close()
         finish_wandb(wandb_run, log, run_dir)
