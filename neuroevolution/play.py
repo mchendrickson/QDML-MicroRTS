@@ -1,6 +1,6 @@
 """Play a trained network against a baseline agent and report its record. Run from the repository root:
 
-    .venv/Scripts/python -m neuroevolution.play --network runs/<run name>/best_network.pt --opponent workerRushAI
+    .venv/Scripts/python -m neuroevolution.play --network neuroevolution/runs/<run name>/best_network.pt --opponent workerRushAI
 
 Without --opponent, it plays each of DEFAULT_OPPONENTS in turn (--games games against each).
 

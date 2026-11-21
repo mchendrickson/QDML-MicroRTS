@@ -10,7 +10,7 @@ it takes the cell if the cell is empty or it is fitter than the network there.
 
 Writes the settings (args.json), each generation's fitness (history.csv), the fittest network seen so far
 (best_network.pt), every cell's elite network (elites/) and archive.csv, listing each filled cell's bins, metric scores
-and fitness, to runs/<run name>/. Play a result with neuroevolution.play.
+and fitness, to neuroevolution/runs/<run name>/. Play a result with neuroevolution.play.
 """
 import argparse
 import csv
@@ -28,7 +28,7 @@ from evotorch.operators import GaussianMutation, SimulatedBinaryCrossOver
 
 from neuroevolution.evaluate import (DEFAULT_MAPS, DEFAULT_OPPONENTS, SELF_PLAY, GameProblem, all_metric_names,
                                      make_metric, make_opponent)
-from neuroevolution.network import DEFAULT_HIDDEN, ObsNetwork, network_from_params, save_network
+from neuroevolution.network import DEFAULT_HIDDEN, PACKAGE_DIR, ObsNetwork, network_from_params, save_network
 
 TOURNAMENT_SIZE = 4  # Each parent is the fittest of this many random elites
 CROSSOVER_ETA = 8  # Simulated binary crossover's spread: higher keeps children closer to their parents
@@ -38,7 +38,8 @@ def parse_args():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--exp-name", default="evoV2", help="Name used in the run folder")
     parser.add_argument("--seed", type=int, default=1, help="Seeds evolution. Games against a random bot still vary")
-    parser.add_argument("--runs-dir", default="runs", help="Where run folders are written")
+    parser.add_argument("--runs-dir", default=os.path.join(PACKAGE_DIR, "runs"),
+                        help="Where run folders are written (default: neuroevolution/runs, wherever training is started)")
     parser.add_argument("--generations", type=int, default=50)
     parser.add_argument("--children", type=int, default=24,
                         help="Children bred and scored per generation; must be even. A multiple of --num-workers keeps "
@@ -135,8 +136,9 @@ class TrainingLog:
     and the QD score, the sum of the elites' fitness.
     """
 
-    def __init__(self, run_dir, network_config, metric_names, num_bins, wandb_run=None):
+    def __init__(self, run_dir, network_config, metric_names, num_bins, problem, wandb_run=None):
         self.network_config = network_config
+        self.problem = problem  # Holds each elite's record against the scripted bots
         self.metric_names, self.num_bins = metric_names, num_bins
         self.wandb_run = wandb_run  # Also log each generation here, if given
         self.best_path = os.path.join(run_dir, "best_network.pt")
@@ -173,8 +175,14 @@ class TrainingLog:
                                 "best_fitness_so_far": self.best_fitness, "seconds": seconds, **stats}, step=generation)
 
     def save_archive(self, searcher):
-        """Save each filled cell's elite as elites/cell_<bin per metric>.pt, and list them in archive.csv."""
+        """Save each filled cell's elite as elites/cell_<bin per metric>.pt, and list them in archive.csv.
+
+        Besides each cell's bins, metric scores and fitness, archive.csv says whether its elite beat any scripted bot
+        (beat_scripted_bot) and which ones, as games won out of games played (bots_beaten, e.g. "lightRushAI 1/2").
+        """
         filled, values, evals = filled_elites(searcher)
+        self.problem.keep_bot_records([values[cell] for cell in filled])
+        games_per_bot = self.problem.maps_per_network
         edges = bin_edges(self.num_bins).tolist()
         rows, kept = [], set()
         for cell in filled:
@@ -183,15 +191,25 @@ class TrainingLog:
             save_network(network_from_params(self.network_config, values[cell]), path, fitness=float(evals[cell, 0]))
             kept.add(os.path.normcase(os.path.abspath(path)))
             rows.append([int(cell), os.path.relpath(path, os.path.dirname(self.archive_path)), float(evals[cell, 0])]
-                        + [f"{edges[b]:.2f} to {edges[b + 1]:.2f}" for b in bins] + evals[cell, 1:].tolist())
+                        + [f"{edges[b]:.2f} to {edges[b + 1]:.2f}" for b in bins] + evals[cell, 1:].tolist()
+                        + bot_columns(self.problem.bot_record(values[cell]), games_per_bot))
         for path in glob.glob(os.path.join(self.elites_dir, "*.pt")):  # Cells don't empty, but stay in step anyway
             if os.path.normcase(os.path.abspath(path)) not in kept:
                 os.remove(path)
         with open(self.archive_path, "w", newline="") as f:
             writer = csv.writer(f)
             writer.writerow(["cell", "network", "fitness"] + [f"{m}_bin" for m in self.metric_names]
-                            + list(self.metric_names))
+                            + list(self.metric_names) + ["beat_scripted_bot", "bots_beaten"])
             writer.writerows(rows)
+
+
+def bot_columns(wins, games_per_bot):
+    """archive.csv's [beat_scripted_bot, bots_beaten] for one elite's {scripted opponent: games won} (blank if
+    unknown): "yes"/"no", and each beaten bot as "name won/played", separated by "; "."""
+    if wins is None:
+        return ["", ""]
+    beaten = [f"{name} {won}/{games_per_bot}" for name, won in wins.items() if won > 0]
+    return ["yes" if beaten else "no", "; ".join(beaten)]
 
 
 def self_play_pool(searcher, top_fraction):
@@ -284,7 +302,7 @@ def main():
                           init_center=network.get_params(), init_stdev=args.stdev_init, seed=args.seed,
                           opponent_weights=args.opponent_weights, metric_names=args.metrics,
                           maps_per_network=args.maps_per_network)
-    log = TrainingLog(run_dir, network.config, args.metrics, args.bins, wandb_run)
+    log = TrainingLog(run_dir, network.config, args.metrics, args.bins, problem, wandb_run)
     print(f"{network.num_params()} weights, map-elites, {args.bins ** len(args.metrics)} cells over "
           f"{', '.join(args.metrics)}", flush=True)
     try:

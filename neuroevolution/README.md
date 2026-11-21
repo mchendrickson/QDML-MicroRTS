@@ -26,7 +26,7 @@ so with noisy games a lucky network can hold a cell on one good score.
 
 ```
 .venv/Scripts/python -m neuroevolution.train --metrics HeavyVsLight WorkersVsCombatants --bins 5
-.venv/Scripts/python -m neuroevolution.play --network runs/<run name>/elites/cell_2_0.pt
+.venv/Scripts/python -m neuroevolution.play --network neuroevolution/runs/<run name>/elites/cell_2_0.pt
 ```
 
 Early networks rarely build anything, and most metrics score 0 when there's nothing to count, so expect the cells
@@ -38,16 +38,18 @@ Run from the repository root (on Linux/macOS use `.venv/bin/python`):
 
 ```
 .venv/Scripts/python -m neuroevolution.train --metrics HeavyVsLight WorkersVsCombatants --generations 20
-.venv/Scripts/python -m neuroevolution.play --network runs/<run name>/best_network.pt --opponent workerRushAI --games 5
+.venv/Scripts/python -m neuroevolution.play --network neuroevolution/runs/<run name>/best_network.pt --opponent workerRushAI --games 5
 ```
 
-Each training run writes to `runs/<exp-name>__<seed>__<time>/`:
+Each training run writes to `neuroevolution/runs/<exp-name>__<seed>__<time>/` (or `--runs-dir`):
 - `args.json`, every setting the run used;
 - `history.csv`, each generation's best and average fitness and duration;
 - `history.csv` also records how many cells are filled and the QD score, the sum of the elites' fitness;
 - `best_network.pt`, the fittest elite seen so far, updated during the run;
 - `elites/cell_<bin of each metric>.pt`, one network per filled cell (bin 0 is the one nearest -1);
-- `archive.csv`, listing each filled cell's bins, metric scores and fitness.
+- `archive.csv`, listing each filled cell's bins, metric scores and fitness, whether its elite beat any scripted
+  bot (`beat_scripted_bot`), and which ones, as games won out of games played (`bots_beaten`, e.g.
+  `lightRushAI 1/2`).
 
 Add `--wandb` to also log each generation's fitness to Weights & Biases (project `--wandb-project`, default
 `qdml-microrts-neuroevolution`; run `wandb login` once first). The run is named after its folder, its config is every
@@ -71,17 +73,18 @@ Add `--record` to save each game as an animated GIF in `recordings/` (or `--reco
 
 ## Fitness
 
-A network plays every opponent on `--maps-per-network` maps (default 3), drawn at random from `--maps` for each network
+A network plays every opponent on `--maps-per-network` maps (default 2), drawn at random from `--maps` for each network
 without repeats; 0 plays them all. Its fitness averages over maps and is weighted over opponents by
 `--opponent-weights` (equal by default; `--opponents lightRushAI POHeavyRush coacAI --opponent-weights 0.8 0.1 0.1`
-makes `lightRushAI` count for 80%). Each game scores:
+makes `lightRushAI` count for 80%). Each game scores (the constants are at the top of `evaluate.py`):
 
 ```
-result (win 1, draw 0.5, loss 0) + 0.1 · (resources gathered / 20 + units produced / 10 + opponent units lost / 10)
+result (win +10, draw 0, loss -10)
++ 1 per resource harvested + 1 per worker produced + 0.2 per building constructed + 4 per combat unit produced
 ```
 
-Each of the three progress terms is capped at 1, so they add at most 0.3 and a better result always beats more
-progress.
+Nothing is capped, so production can outweigh the result: a loss with 15 workers and 15 resources harvested scores
+20.2, more than a win with nothing built.
 
 ### Self-play
 
@@ -105,4 +108,4 @@ Fitness against the pool isn't stable: the pool gets stronger as evolution goes 
 - **All units share one set of scores.** The network sees the whole map once per step, so units only choose differently
   when different options are legal for them.
 - **Fitness is noisy.** Against a random bot, `best_network.pt` may just have been lucky.
-- **It maximises winning.** The project's target of about a 50% win rate isn't built into the fitness.
+- **It rewards winning and producing.** The project's target of about a 50% win rate isn't built into the fitness.

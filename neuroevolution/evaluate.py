@@ -9,7 +9,8 @@ from gym_microrts import microrts_ai
 
 from agents import RandomAgent
 from diversity import GameRecorder, Metric, diversity_metrics
-from diversity.diversity_metrics import get_all_units, resources_generated
+from diversity.diversity_metrics import (BARRACKS_PLANE, WORKER_PLANE, count_produced, get_all_combat_units,
+                                         resources_generated)
 from main import play
 from neuroevolution.network import ObsNetwork, ObsNetworkAgent, network_from_params
 
@@ -27,14 +28,14 @@ DEFAULT_MAPS = ["maps/8x8/basesWorkers8x8.xml",
 
 SELF_PLAY = "self"  # Opponent name meaning "a network from the self-play pool" (the current elites)
 DEFAULT_OPPONENTS = ["lightRushAI", "POHeavyRush", "POWorkerRush", "PORangedRush", "coacAI", SELF_PLAY]
-OPPONENT_OWNER_PLANE = 12  # Observation plane that is 1 where a unit belongs to the opponent
+BASE_PLANE = 15  # Observation plane that is 1 where a unit is a base
 
-# Each progress term of the fitness adds up to PROGRESS_WEIGHT, reached at these amounts. The three together are worth
-# less than the gap between results, so a better result always beats more progress
-PROGRESS_WEIGHT = 0.1
-RESOURCES_SCALE = 20
-UNITS_SCALE = 10
-KILLS_SCALE = 10
+# Fitness for one game (game_fitness): the result, plus a reward for each thing the network did
+WIN_REWARD, DRAW_REWARD, LOSS_REWARD = 10.0, 0.0, -10.0
+RESOURCE_REWARD = 1.0  # Per resource harvested (returned to the network's bank)
+WORKER_REWARD = 1.0  # Per worker produced
+BUILDING_REWARD = 0.2  # Per building (base or barracks) constructed
+COMBAT_UNIT_REWARD = 4.0  # Per light, heavy or ranged unit produced
 
 
 def make_opponent(name, seed=0):
@@ -66,33 +67,30 @@ def make_metric(name):
     return getattr(diversity_metrics, name)()
 
 
-def opponent_units_lost(trajectory):
-    """How many of the opponent's units died: the sum of step-to-step decreases in how many it has."""
-    counts = trajectory.obs[..., OPPONENT_OWNER_PLANE].sum(axis=(1, 2)).astype(np.int64)  # (T,) opponent units per step
-    return int(np.clip(-np.diff(counts), 0, None).sum())  # Add up only the decreases
-
-
 def game_fitness(trajectory):
-    """Score one game, between 0 and 1.3.
+    """Score one game: +10 for a win, 0 for a draw (including hitting max_steps), -10 for a loss, plus +1 per resource
+    harvested, +1 per worker produced, +0.2 per building constructed and +4 per combat unit produced.
 
-    The result (win 1, draw 0.5, loss 0) decides most of it. Early networks almost never win, so that alone would give
-    selection nothing to work with: progress adds up to 0.3 more, for gathering, producing and killing.
+    Units and buildings count when they appear on the map (count_produced), so the starting base and workers don't.
     """
-    result = 1.0 if trajectory.won else 0.5 if trajectory.winner is None else 0.0
-    progress = (min(resources_generated(trajectory) / RESOURCES_SCALE, 1.0)
-                + min(get_all_units(trajectory) / UNITS_SCALE, 1.0)
-                + min(opponent_units_lost(trajectory) / KILLS_SCALE, 1.0))
-    return result + PROGRESS_WEIGHT * progress
+    result = WIN_REWARD if trajectory.won else DRAW_REWARD if trajectory.winner is None else LOSS_REWARD
+    buildings = count_produced(trajectory, BASE_PLANE) + count_produced(trajectory, BARRACKS_PLANE)
+    return (result
+            + RESOURCE_REWARD * resources_generated(trajectory)
+            + WORKER_REWARD * count_produced(trajectory, WORKER_PLANE)
+            + BUILDING_REWARD * buildings
+            + COMBAT_UNIT_REWARD * get_all_combat_units(trajectory))
 
 
 def evaluate_params(params, map_paths, self_play_params=None, *, config, opponents, max_steps, metric_names,
                     opponent_weights=None):
-    """Score the network with this config and weights on map_paths. Returns (fitness, features).
+    """Score the network with this config and weights on map_paths. Returns (fitness, features, bot_wins).
 
     fitness:  its game_fitness over every (map, opponent) pair, averaged over maps and weighted over opponents by
               opponent_weights (one per opponent; None = equal weights).
     features: one score in [-1, 1] per name in metric_names, each the metric's score_games over all of the network's
               games.
+    bot_wins: {scripted opponent name: games won against it}, one entry per opponent other than SELF_PLAY.
 
     map_paths:        the maps this network plays (GameProblem samples them per network).
     self_play_params: needed when opponents includes SELF_PLAY. One weight vector per map in map_paths: the self-play
@@ -101,6 +99,7 @@ def evaluate_params(params, map_paths, self_play_params=None, *, config, opponen
     agent = ObsNetworkAgent(network_from_params(config, params))
     fitnesses = np.zeros((len(map_paths), len(opponents)))
     trajectories = []  # The network's side of every game
+    bot_wins = {name: 0 for name in opponents if name != SELF_PLAY}
     for i, map_path in enumerate(map_paths):
         for j, name in enumerate(opponents):
             if name == SELF_PLAY:
@@ -112,8 +111,10 @@ def evaluate_params(params, map_paths, self_play_params=None, *, config, opponen
                           verbose=False, recorder=recorder)
             trajectories.append(recorder.trajectories(winner)[0])
             fitnesses[i, j] = game_fitness(trajectories[-1])
+            if name != SELF_PLAY and trajectories[-1].won:
+                bot_wins[name] += 1
     fitness = float(np.average(fitnesses.mean(axis=0), weights=opponent_weights))
-    return fitness, [make_metric(name).score_games(trajectories) for name in metric_names]
+    return fitness, [make_metric(name).score_games(trajectories) for name in metric_names], bot_wins
 
 
 def init_worker():
@@ -159,6 +160,7 @@ class GameProblem(Problem):
         self.maps_per_network = maps_per_network or len(self.map_paths)
         self.self_play_pool = [np.asarray(init_center, dtype=np.float32)]  # Until the first generation has elites
         self.rng = np.random.default_rng(seed)  # Picks each network's maps and self-play opponents
+        self.bot_wins = {}  # Weights (as bytes) -> that network's {scripted opponent: games won}; see bot_record
         super().__init__("max", solution_length=ObsNetwork(**network_config).num_params(), dtype=torch.float32,
                          seed=seed, eval_data_length=len(self.metric_names))
         # "spawn" starts each worker fresh, so no JVM state is copied from this process
@@ -192,9 +194,23 @@ class GameProblem(Problem):
             results = [self.fitness(*job) for job in jobs]
         else:
             results = self.pool.starmap(self.fitness, jobs, chunksize=1)  # Results come back in the order of jobs
-        fitnesses, features = zip(*results)
+        fitnesses, features, bot_wins = zip(*results)
+        for p, wins in zip(params, bot_wins):
+            self.bot_wins[np.asarray(p, dtype=np.float32).tobytes()] = wins
         batch.set_evals(torch.tensor(fitnesses, dtype=torch.float32),
                         torch.tensor(features, dtype=torch.float32).reshape(len(params), -1))
+
+    def bot_record(self, params):
+        """The scored network with these weights' {scripted opponent: games won}, or None if it wasn't scored here.
+
+        Each network plays maps_per_network games against each scripted opponent.
+        """
+        return self.bot_wins.get(np.asarray(params, dtype=np.float32).tobytes())
+
+    def keep_bot_records(self, params_list):
+        """Forget the bot records of every network not in params_list (e.g. the current elites), to save memory."""
+        keep = {np.asarray(p, dtype=np.float32).tobytes() for p in params_list}
+        self.bot_wins = {key: wins for key, wins in self.bot_wins.items() if key in keep}
 
     def close(self):
         if self.pool is not None:
