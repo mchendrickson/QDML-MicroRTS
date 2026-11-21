@@ -31,7 +31,7 @@ DEFAULT_OPPONENTS = ["lightRushAI", "POHeavyRush", "POWorkerRush", "PORangedRush
 BASE_PLANE = 15  # Observation plane that is 1 where a unit is a base
 
 # Fitness for one game (game_fitness): the result, plus a reward for each thing the network did
-WIN_REWARD, DRAW_REWARD, LOSS_REWARD = 10.0, 0.0, -10.0
+WIN_REWARD, DRAW_REWARD, LOSS_REWARD = 20.0, 10.0, 0.0
 RESOURCE_REWARD = 1.0  # Per resource harvested (returned to the network's bank)
 WORKER_REWARD = 1.0  # Per worker produced
 BUILDING_REWARD = 0.2  # Per building (base or barracks) constructed
@@ -68,7 +68,7 @@ def make_metric(name):
 
 
 def game_fitness(trajectory):
-    """Score one game: +10 for a win, 0 for a draw (including hitting max_steps), -10 for a loss, plus +1 per resource
+    """Score one game: +20 for a win, +10 for a draw (including hitting max_steps), 0 for a loss, plus +1 per resource
     harvested, +1 per worker produced, +0.2 per building constructed and +4 per combat unit produced.
 
     Units and buildings count when they appear on the map (count_produced), so the starting base and workers don't.

@@ -79,12 +79,12 @@ without repeats; 0 plays them all. Its fitness averages over maps and is weighte
 makes `lightRushAI` count for 80%). Each game scores (the constants are at the top of `evaluate.py`):
 
 ```
-result (win +10, draw 0, loss -10)
+result (win +20, draw +10, loss 0)
 + 1 per resource harvested + 1 per worker produced + 0.2 per building constructed + 4 per combat unit produced
 ```
 
 Nothing is capped, so production can outweigh the result: a loss with 15 workers and 15 resources harvested scores
-20.2, more than a win with nothing built.
+30.2, more than a win with nothing built (20).
 
 ### Self-play
 
