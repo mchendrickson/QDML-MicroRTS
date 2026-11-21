@@ -114,7 +114,7 @@ def evaluate_diversity(player0, player1, metrics=None, num_games=2, verbose=True
     """
     # Imported here because diversity.evaluator imports play() from this file
     from diversity import DiversityEvaluator, HeavyVsLight
-    from diversity.example_metrics import EarlyEconomyVsLateEconomy, RangedVsMelee, WorkersVsCombatants
+    from diversity.diversity_metrics import EarlyEconomyVsLateEconomy, RangedVsMelee, WorkersVsCombatants
     if metrics is None:
         metrics = [HeavyVsLight(), RangedVsMelee(), WorkersVsCombatants(), EarlyEconomyVsLateEconomy()]  # Default metrics; one score per metric, in this order
     evaluator = DiversityEvaluator(metrics, num_games=num_games, **evaluator_kwargs)
