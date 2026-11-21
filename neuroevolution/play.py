@@ -13,9 +13,6 @@ import os
 import random
 import sys
 
-import numpy as np
-from PIL import Image
-
 from diversity.recorder import FrameRecorder
 from main import play
 from neuroevolution.evaluate import DEFAULT_MAPS, make_opponent
