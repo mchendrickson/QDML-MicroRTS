@@ -5,46 +5,8 @@ import numpy as np
 
 from agents.base import Agent
 from microrts_java import game_state
-from agents.controller_agent import COMBAT_TYPES
 
 from neuroevolution_dns.convlstm_policy import ConvLSTMPolicy
-
-# unit type: 13 = none, 14 = resource, 15 = base, 16 = barracks, 17 = worker, 18 = light, 19 = heavy, 20 = ranged
-UNIT_PLANES = {
-    "Resource": 14,
-    "Base": 15,
-    "Barracks": 16,
-    "Worker": 17,
-    "Light": 18,
-    "Heavy": 19,
-    "Ranged": 20,
-}
-
-UNIT_NAMES = {
-    14: "Resource",
-    15: "Base",
-    16: "Barracks",
-    17: "Worker",
-    18: "Light",
-    19: "Heavy",
-    20: "Ranged",
-}
-
-
-def extract_unit_infos(utt):
-    """get name, health, cost and position in obs of all unit types in the game"""
-    unit_infos = {}
-    for unit_type in utt.getUnitTypes():
-        name = unit_type.name
-        max_hp = unit_type.hp
-        cost = unit_type.cost
-        unit_infos[name] = {
-            "max_hp": max_hp,
-            "cost": cost,
-            "name": name,
-            "plane": UNIT_PLANES[name]
-        }
-    return unit_infos
 
 
 class ConvLSTMAgent(Agent):
@@ -56,7 +18,6 @@ class ConvLSTMAgent(Agent):
     def bind(self, client, utt, player):
         self.client = client
         self.player = player
-        self.unit_infos = extract_unit_infos(utt)
         self.h_c = None  # reset at the start of every game
         self.policy.to(self.device)
         self.policy.eval()
@@ -106,6 +67,9 @@ class ConvLSTMAgent(Agent):
         Instead of gym's (h, w, 27), this returns (h, w, 29), reshaped for torch (1, 29, h, w).
         """
         gs = game_state(self.client)
+        
+        # TODO: WARNING: Partially observable environments also add planes in these same positions,
+        # if we want to use them we will need to think about how we want to adjust this method.
         
         # Broadcast resource to a feature plane.
         resources = gs.getPlayer(self.player).getResources()  # int

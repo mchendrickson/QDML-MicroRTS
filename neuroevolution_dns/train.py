@@ -54,6 +54,7 @@ from gym_microrts import microrts_ai
 import torch
 from evotorch.operators import GaussianMutation, SimulatedBinaryCrossOver
 
+from game import Game, GameConfig
 from neuroevolution_dns.checkpoint import (
     load_best,
     save_quality_diverse_checkpoint,
@@ -219,12 +220,21 @@ def main():
     opponent_names = [args.single_opponent] if args.single_opponent else args.opponents
     opponents = resolve_opponents(opponent_names)
 
+    game_config = GameConfig(render=False, verbose=False, max_steps=args.max_steps)
+    game = Game(
+        p0=None,    # Will be set in evaluate_network
+        p1=None,    # Will be set in ConvLSTMProblem.evaluate_network TODO: Need to make Game handle multiple oppnents on its own.
+        map_path=args.map_path,
+        config=game_config,
+    )
+
     problem = ConvLSTMProblem(
         map_path=args.map_path,
         max_steps=args.max_steps,
         opponents=opponents,
         device=resolve_device(args.device),
         num_actors=args.num_actors,
+        game=game,
     )
     searcher = make_searcher(
         problem,

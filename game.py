@@ -45,24 +45,167 @@ class GameConfig:
         return np.asarray(self.reward_weights, dtype=np.float32)
 
 
+@dataclass(frozen=True)
+class UnitPlaneIDs:
+    """The plane IDs for the different unit types in the observation."""
+    _IDs: dict[int, str] = field(default_factory=lambda: {
+        # unit type: 13 = none
+        14: "Resource",
+        15: "Base",
+        16: "Barracks",
+        17: "Worker",
+        18: "Light",
+        19: "Heavy",
+        20: "Ranged",
+    })
+
+    def __getitem__(self, key):
+        # Check if the key is an int or a string, and return the corresponding value from the dictionary
+        if isinstance(key, int):
+            return self._IDs.get(key, None)
+        elif isinstance(key, str):
+            for k, v in self._IDs.items():
+                if v == key:
+                    return k
+            return None
+
+
+class GameInfo:
+    """
+    Information about the game, including the environment, unit stats, and feature planes.
+    
+    Map height and width are available from env.height and env.width. The unit cost and max HP masks
+    are generated on demand and cached for future use.
+    
+    Information will be available during and after the game, until reset() is called.
+    
+    Attributes:
+        env: The MicroRTS environment for the game.
+        num_planes: The number of feature planes in the observation.
+        unit_planes: The plane IDs for the different unit types in the observation.
+        unit_stats: A dictionary containing the cost and max HP for each unit type in the game
+    """
+    def __init__(self,
+                 env: MicroRTSGridModeVecEnv,
+                 unit_plane_ids: UnitPlaneIDs = UnitPlaneIDs()
+                 ):
+        self.env = env
+        self.height = env.height
+        self.width = env.width
+        self.num_planes = sum(env.num_planes)
+        self.unit_planes = unit_plane_ids
+        self.unit_stats = {
+            unit_type.name: {
+                                "cost": unit_type.cost,
+                                "max_hp": unit_type.hp
+                            } for unit_type in env.real_utt.getUnitTypes()
+        }
+        self._unit_cost_mask = None  # Will be generated on demand
+        self._unit_max_hp_mask = None  # Will be generated on demand        
+        
+    @property
+    def get_unit_cost_mask(self):
+        """
+        Generate a mask for unit resource costs.
+        Returns:
+            A numpy array of shape (1, height, width, num_planes), dtype: float32, containing the
+            unit costs.
+        """
+        if self._unit_cost_mask is None:
+            self._unit_cost_mask = self.generate_unit_mask(stat="cost")
+        return self._unit_cost_mask
+
+    @property
+    def get_unit_max_hp_mask(self):
+        """
+        Generate a mask for unit max HP based on the unit stats.
+        
+        Ensures HP values are no higher than 4, as that is what the observation format can represent.
+        The mask is inverted to 1.0 / max_hp so it can be used to compute HP percentage later.
+        
+        Returns:
+            A numpy array of shape (1, height, width, num_planes), dtype: float32
+        """
+        if self._unit_max_hp_mask is None:
+            self._unit_max_hp_mask = self.generate_unit_mask(stat="max_hp",
+                                                             processor=lambda x: 1.0 / min(x, 4))  # clamp to 4 and invert so we can use it to get hp percentage later
+        return self._unit_max_hp_mask
+
+    def generate_unit_mask(self, stat: str, processor: Callable = None):
+        """
+        Generate a mask for unit stats based on the unit stats.
+        
+        stat: The stat to generate the mask for (e.g., "cost", "max_hp").
+        processor: A function to apply to each stat value before generating the mask.
+        
+        Returns:
+            A numpy array of shape (1, height, width, num_planes), dtype: float32
+        """
+        stat_mask = np.ones((1, self.env.height, self.env.width, self.num_planes), dtype=np.float32)
+        for unit_name, stats in self.unit_stats.items():
+            plane_id = self.unit_planes[unit_name]
+            value = stats[stat]
+            if processor is not None:
+                value = processor(value)
+            stat_mask[:, :, :, plane_id] = value
+            
+        return stat_mask
+    
+    def reset(self,
+              env: MicroRTSGridModeVecEnv,
+              keep_unit_info: bool = True):
+        """
+        Reset the game environment and game info. The old env can be kept by passing it
+        to this method. In that case, the env's reset method is called to start a new game.
+        If a different environment is passed, it will replace the current one and reset it to start
+        a new game. In that case, the unit info (unit_planes and unit_stats) can optionally be kept
+        or regenerated from the new env's unit type table.
+        """
+        if self.env is not env:
+            
+            # Replace the environment with a new one and reset the game info
+            self.env = env
+            self.height = env.height
+            self.width = env.width
+            self.num_planes = sum(env.num_planes)
+            
+            if not keep_unit_info:
+                self.unit_planes = UnitPlaneIDs()
+                self.unit_stats = {
+                    unit_type.name: {
+                                        "cost": unit_type.cost,
+                                        "max_hp": unit_type.hp
+                                    } for unit_type in env.real_utt.getUnitTypes()
+                }
+                self._unit_cost_mask = None
+                self._unit_max_hp_mask = None
+            
+        # Start a new game in the environment
+        return self.env.reset()
+
+
 class Game:
     def __init__(self,
-                 p0: Agent | Callable,
-                 p1: Agent | Callable,
+                 p0: Agent | Callable | None,  # TODO: Allow for multiple players and maybe maps to be specified so the env can be kept.
+                 p1: Agent | Callable | None,
                  map_path: str,
-                 config: GameConfig):
+                 config: GameConfig,
+                 reuse_env: bool = False):
         """
         Represents a single game between two players.
         
         p0, p1:   The two players, either a Python agent (subclass of Agent) or a Java bot function.
+                If None is passed, it is expected that players will be set before play() is called.
         map_path:  Path to the XML map file to play on.
         config:   Configuration for the game, including max_steps, render, step_speed, verbose, and
                   reward_weight.
+        reuse_env: If True, the same MicroRTSGridModeVecEnv will be reused for multiple games. 
         """
         self.p0 = p0
         self.p1 = p1
         self.map_path = map_path
         self.config = config
+        self.reuse_env = reuse_env
         
     def play(
         self,
@@ -75,15 +218,28 @@ class Game:
         
         recorder:  Object that records the game before and after each step. (Optional)
         frame_callback: Called with an RGB frame after each rendered step. (Optional)
-        """
-        envs = self._make_env()
         
+        Raises:
+            ValueError: If both players are not set before calling play().
+        """
+        if self.p0 is None or self.p1 is None:
+            raise ValueError("Both players must be set before calling play().")
+        
+        if self.reuse_env and hasattr(self, "info"):
+            envs = self.info.env
+        else:
+            envs = self._make_env()
+        
+        if not hasattr(self, "info"):
+            self.info = GameInfo(envs)
+            
         try:
             agents = self._init_agents(envs)
             
             # Start a new game. Returns observations of shape (num_envs, 16, 16, 27), one per Python
             # agent's slot (dummy values for bot-vs-bot)
-            obs = envs.reset()
+            self.info.reset(envs)  #obs = envs.reset()
+            
             total_rewards = np.zeros(envs.num_envs)  # Sum of each slot's weighted rewards over game
             winner = None  # Stays None if the game ends in a draw or hits max_steps
             
@@ -114,8 +270,13 @@ class Game:
             # Close only the Java game client. envs.close() would also shut down the JVM, which
             # can't be restarted in the same process, so it would make every later game in this
             # process fail. The JVM shuts down at process exit.
-            envs.vec_client.close()
-
+            if not self.reuse_env:
+                envs.vec_client.close()
+                
+    def __del__(self):
+        """Close the Java game client when this Game object is deleted."""
+        if hasattr(self, "info"):
+            self.info.env.vec_client.close()
 
     def _make_env(self) -> MicroRTSGridModeVecEnv | MicroRTSBotVecEnv:
         """Build the env that matches the kinds of players given."""
@@ -139,7 +300,8 @@ class Game:
         # Both Java bots: the env runs both sides itself and ignores the actions passed to step()
         return MicroRTSBotVecEnv(ai1s=[self.p0], ai2s=[self.p1], **common)
     
-    
+    #NOTE: MUST BE CALLED AT THE BEGINNING OF EVERY GAME WHEN REUSING ENV'S AND STUFF. SOME AGENTS
+    # RELY ON BIND TO RESET THEIR STATE.
     def _init_agents(self,
                      envs: MicroRTSGridModeVecEnv | MicroRTSBotVecEnv) -> list[Agent]:
         """

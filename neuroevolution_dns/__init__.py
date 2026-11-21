@@ -64,10 +64,12 @@ from neuroevolution_dns.convlstm_agent import ConvLSTMAgent
 from neuroevolution_dns.convlstm_policy import ConvLSTMPolicy
 from neuroevolution_dns.convlstm_problem import ConvLSTMProblem
 from neuroevolution_dns.neuroevolution import DominatedNoveltySearch
+from neuroevolution_dns.fitness_evaluator import FitnessEvaluator
 
 __all__ = [
     "ConvLSTMAgent",
     "ConvLSTMPolicy",
     "ConvLSTMProblem",
     "DominatedNoveltySearch",
+    "FitnessEvaluator",
 ]
