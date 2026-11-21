@@ -2,6 +2,9 @@
 
 EvoTorch evolves a flat vector of numbers, so the network's shape is fixed and evolution only changes its weights.
 """
+import glob  # Finding training runs
+import os
+
 import numpy as np  # Array maths for the observation, outputs and actions
 import torch  # The network itself
 from torch import nn
@@ -15,6 +18,20 @@ NUM_ACTION_OUTPUTS = 78  # One network output per option in a cell's action mask
 
 
 DEFAULT_HIDDEN = (32, 32, 32)  # Sizes of the hidden layers, in order
+
+PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
+# Where training runs may be: train.py writes to runs/ under whatever directory it was started from
+RUNS_DIRS = [os.path.join(PACKAGE_DIR, "runs"), os.path.join(os.path.dirname(PACKAGE_DIR), "runs"),
+             os.path.join(os.getcwd(), "runs")]
+
+
+def latest_run_dir():
+    """The training run in any of RUNS_DIRS whose MAP-Elites archive (archive.csv) was saved most recently, or None
+    if there is none."""
+    archives = {os.path.normcase(os.path.abspath(p)): p for d in RUNS_DIRS
+                for p in glob.glob(os.path.join(d, "*", "archive.csv"))}
+    latest = max(archives.values(), key=os.path.getmtime, default=None)
+    return os.path.dirname(latest) if latest else None
 
 
 class ObsNetwork(nn.Module):

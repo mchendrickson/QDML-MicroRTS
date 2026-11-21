@@ -16,14 +16,9 @@ import sys
 from diversity.recorder import FrameRecorder
 from main import play
 from neuroevolution.evaluate import DEFAULT_MAPS, SELF_PLAY, make_opponent
-from neuroevolution.network import ObsNetwork, ObsNetworkAgent, load_network
+from neuroevolution.network import RUNS_DIRS, ObsNetwork, ObsNetworkAgent, load_network
 
 DEFAULT_OPPONENTS = ["lightRushAI", "POHeavyRush", "POWorkerRush", "PORangedRush", "CoacAI"]
-
-PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
-# Where training runs may be: train.py writes to runs/ under whatever directory it was started from
-RUNS_DIRS = [os.path.join(PACKAGE_DIR, "runs"), os.path.join(os.path.dirname(PACKAGE_DIR), "runs"),
-             os.path.join(os.getcwd(), "runs")]
 
 
 def run_label(path):
