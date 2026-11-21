@@ -85,16 +85,17 @@ def game_fitness(trajectory):
     return result + PROGRESS_WEIGHT * progress
 
 
-def evaluate_params(params, self_play_params=None, *, config, opponents, map_paths, max_steps, opponent_weights=None,
-                    metric_names=()):
-    """Fitness of the network with this config and weights: its game_fitness over every (map, opponent) pair, averaged
-    over maps and weighted over opponents by opponent_weights (one per opponent; None = equal weights).
+def evaluate_params(params, self_play_params=None, *, config, opponents, map_paths, max_steps, metric_names,
+                    opponent_weights=None):
+    """Score the network with this config and weights. Returns (fitness, features).
+
+    fitness:  its game_fitness over every (map, opponent) pair, averaged over maps and weighted over opponents by
+              opponent_weights (one per opponent; None = equal weights).
+    features: one score in [-1, 1] per name in metric_names, each the metric's score_games over all of the network's
+              games.
 
     self_play_params: needed when opponents includes SELF_PLAY. One weight vector per map: the self-play opponent the
                       network meets on that map (picked from the self-play pool by GameProblem).
-
-    With metric_names, returns (fitness, features) instead: features holds one score in [-1, 1] per metric, each the
-    metric's score_games over all of the network's games.
     """
     agent = ObsNetworkAgent(network_from_params(config, params))
     fitnesses = np.zeros((len(map_paths), len(opponents)))
@@ -111,8 +112,6 @@ def evaluate_params(params, self_play_params=None, *, config, opponents, map_pat
             trajectories.append(recorder.trajectories(winner)[0])
             fitnesses[i, j] = game_fitness(trajectories[-1])
     fitness = float(np.average(fitnesses.mean(axis=0), weights=opponent_weights))
-    if not metric_names:
-        return fitness
     return fitness, [make_metric(name).score_games(trajectories) for name in metric_names]
 
 
@@ -127,11 +126,11 @@ class GameProblem(Problem):
     Each process can host only one JVM, so parallel games need processes. EvoTorch's own num_actors would start them
     with ray; a plain process pool does the same job with less to go wrong. num_workers=0 plays in this process.
 
-    New networks that EvoTorch asks the problem for (a GA's first population, for instance) are sampled from a Gaussian
-    around init_center with spread init_stdev, so every algorithm starts from the same weights.
+    New networks that EvoTorch asks the problem for (MAP-Elites' starting networks) are sampled from a Gaussian around
+    init_center with spread init_stdev.
 
-    metric_names: diversity metrics (in diversity.example_metrics) to score each network with as well, for MAP-Elites.
-                  Their scores go in each solution's eval data, after the fitness, in this order.
+    metric_names: the diversity metrics (in diversity.diversity_metrics) every network is also scored with, at least
+                  one. Their scores go in each solution's eval data, after the fitness, in this order.
 
     Self-play: when opponents includes SELF_PLAY, each network meets one network from self.self_play_pool per map,
     picked at random. The pool starts as just init_center; train.py replaces it with the current elites after every
@@ -139,7 +138,9 @@ class GameProblem(Problem):
     """
 
     def __init__(self, network_config, opponents, map_paths, max_steps, num_workers, init_center, init_stdev,
-                 seed=None, opponent_weights=None, metric_names=()):
+                 metric_names, seed=None, opponent_weights=None):
+        if not metric_names:
+            raise ValueError("GameProblem needs at least one metric name.")
         self.network_config = network_config
         self.init_center = torch.as_tensor(init_center, dtype=torch.float32)
         self.init_stdev = init_stdev
@@ -180,13 +181,10 @@ class GameProblem(Problem):
         params = [row for row in batch.values.detach().cpu().numpy()]
         jobs = [(p, self._self_play_opponents()) for p in params]
         if self.pool is None:
-            fitnesses = [self.fitness(*job) for job in jobs]
+            results = [self.fitness(*job) for job in jobs]
         else:
-            fitnesses = self.pool.starmap(self.fitness, jobs, chunksize=1)  # Results come back in the order of jobs
-        if not self.metric_names:
-            batch.set_evals(torch.tensor(fitnesses, dtype=torch.float32))
-            return
-        fitnesses, features = zip(*fitnesses)
+            results = self.pool.starmap(self.fitness, jobs, chunksize=1)  # Results come back in the order of jobs
+        fitnesses, features = zip(*results)
         batch.set_evals(torch.tensor(fitnesses, dtype=torch.float32),
                         torch.tensor(features, dtype=torch.float32).reshape(len(params), -1))
 
