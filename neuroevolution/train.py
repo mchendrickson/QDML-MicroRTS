@@ -53,11 +53,11 @@ def parse_args():
                         help="Hidden layer sizes in order, e.g. --hidden 32 32 (none given = no hidden layer)")
     parser.add_argument("--opponents", nargs="+", default=list(DEFAULT_OPPONENTS),
                         help="Opponents every network plays: \"random\" (Python RandomAgent), microrts_ai bot names, or "
-                             f"\"{SELF_PLAY}\" (self-play: a network from the current elites, see --self-play-top). "
+                             f"\"{SELF_PLAY}\" (self-play: a network from the self-play pool, see --self-play-min). "
                              f"Default: {' '.join(DEFAULT_OPPONENTS)}")
-    parser.add_argument("--self-play-top", type=float, default=0.2,
-                        help=f"With --opponents {SELF_PLAY}: the fraction of elites, fittest first, that make up the "
-                             "self-play pool (default 0.2: the top 20%%; 0 keeps only the single fittest elite)")
+    parser.add_argument("--self-play-min", type=int, default=10,
+                        help=f"With --opponents {SELF_PLAY}: the self-play pool is every elite with positive fitness, "
+                             "topped up to at least this many networks with generation 1's random starting networks")
     parser.add_argument("--opponent-weights", type=float, nargs="+", default=None,
                         help="How much each opponent's games count toward fitness, one per opponent, e.g. 0.8 0.1 0.1 "
                              "(default: equal)")
@@ -235,19 +235,23 @@ def bot_columns(wins, games_per_bot):
     return ["yes" if beaten else "no", "; ".join(beaten)]
 
 
-def self_play_pool(searcher, top_fraction):
-    """The weights of the fittest top_fraction of the filled cells' elites (at least one), fittest first."""
+def self_play_pool(searcher, minimum, starting_networks, rng):
+    """The weights of every filled cell's elite with positive fitness, topped up to at least minimum networks (when
+    there are enough) with starting_networks, generation 1's random starting networks, picked at random by rng without
+    repeats. Before any cell is filled, the pool is just minimum starting networks."""
     filled, values, evals = filled_elites(searcher)
-    ranked = filled[np.argsort(-evals[filled, 0])]
-    count = max(1, int(round(top_fraction * len(ranked))))
-    return [values[k] for k in ranked[:count]]
+    pool = [values[k] for k in filled if evals[k, 0] > 0]
+    missing = min(minimum - len(pool), len(starting_networks))
+    if missing > 0:
+        pool += [starting_networks[k] for k in rng.choice(len(starting_networks), size=missing, replace=False)]
+    return pool
 
 
 def validate_args(args):
     """Check the settings before anything starts, exiting with a message on a bad one. With no --metrics, fills in
     every metric."""
-    if not 0.0 <= args.self_play_top <= 1.0:
-        sys.exit("--self-play-top must be between 0 and 1.")
+    if args.self_play_min < 1:
+        sys.exit("--self-play-min must be at least 1.")
     for name in args.opponents:
         make_opponent(name)  # Stop on a misspelled opponent now, not after the workers have started
     if args.opponent_weights is not None and (len(args.opponent_weights) != len(args.opponents)
@@ -308,13 +312,21 @@ def finish_wandb(wandb_run, log, run_dir):
 
 
 def evolve(args, searcher, problem, log):
-    """Run every generation, logging each one and, with self-play, handing its elites to the next as opponents."""
+    """Run every generation, logging each one and, with self-play, handing its elites to the next as opponents.
+
+    The self-play pool's filler comes from the starting networks, saved before generation 1 replaces the ones that
+    don't win a cell.
+    """
+    starting_networks = searcher.population.values.detach().cpu().numpy().copy()
+    rng = np.random.default_rng(args.seed)  # Picks the filler; separate from GameProblem's, so maps are unchanged
+    if problem.self_play:  # Generation 1 plays a random sample of the starting networks
+        problem.set_self_play_pool(self_play_pool(searcher, args.self_play_min, starting_networks, rng))
     for generation in range(1, args.generations + 1):
         start = time.monotonic()
         searcher.step()
         log.record(generation, searcher, time.monotonic() - start)
         if problem.self_play:  # The next generation plays this one's elites
-            problem.set_self_play_pool(self_play_pool(searcher, args.self_play_top))
+            problem.set_self_play_pool(self_play_pool(searcher, args.self_play_min, starting_networks, rng))
 
 
 def main():

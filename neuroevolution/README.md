@@ -93,11 +93,12 @@ Nothing is capped, so production can outweigh the result: a loss with 15 workers
 Add `self` to `--opponents` to also play the current elites:
 
 ```
-.venv/Scripts/python -m neuroevolution.train --opponents workerRushAI lightRushAI POHeavyRush coacAI randomBiasedAI self --self-play-top 0.2
+.venv/Scripts/python -m neuroevolution.train --opponents workerRushAI lightRushAI POHeavyRush coacAI randomBiasedAI self --self-play-min 10
 ```
 
-After every generation, the self-play pool becomes the fittest `--self-play-top` fraction of the filled cells' elites.
-The default, 0.2, is the top 20%; 0 keeps only the single fittest elite. Generation 1 plays the starting network. On each map, a network
+After every generation, the self-play pool becomes every filled cell's elite with positive fitness. If that's fewer
+than `--self-play-min` networks (default 10), random starting networks from generation 1 make up the difference, picked
+again each generation. Generation 1 plays `--self-play-min` of the starting networks. On each map, a network
 meets one pool network picked at random, so `self` costs one game per map like any other opponent, and
 `--opponent-weights` weights it like one too. The network being scored is always player 0.
 

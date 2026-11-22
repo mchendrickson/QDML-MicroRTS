@@ -138,8 +138,8 @@ class GameProblem(Problem):
     all. Every opponent plays on the same maps.
 
     Self-play: when opponents includes SELF_PLAY, each network meets one network from self.self_play_pool per map,
-    picked at random. The pool starts as just init_center; train.py replaces it with the current elites after every
-    generation (set_self_play_pool).
+    picked at random. The pool starts as just init_center; train.py sets it before generation 1 and replaces it after
+    every generation (set_self_play_pool).
     """
 
     def __init__(self, network_config, opponents, map_paths, max_steps, num_workers, init_center, init_stdev,
