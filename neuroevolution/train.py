@@ -30,9 +30,6 @@ from neuroevolution.evaluate import (DEFAULT_MAPS, DEFAULT_OPPONENTS, SELF_PLAY,
                                      make_metric, make_opponent)
 from neuroevolution.network import DEFAULT_HIDDEN, PACKAGE_DIR, ObsNetwork, network_from_params, save_network
 
-TOURNAMENT_SIZE = 4  # Each parent is the fittest of this many random elites
-CROSSOVER_ETA = 8  # Simulated binary crossover's spread: higher keeps children closer to their parents
-
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -46,6 +43,11 @@ def parse_args():
                              "every worker busy (generation 1 also scores one starting network per cell)")
     parser.add_argument("--stdev-init", type=float, default=0.1,
                         help="Spread of the starting networks around PyTorch's initial weights, and the mutation size")
+    parser.add_argument("--tournament-size", type=int, default=4,
+                        help="Each parent is the fittest of this many elites drawn at random from the filled cells "
+                             "(higher = fitter parents, less exploration)")
+    parser.add_argument("--crossover-eta", type=float, default=8.0,
+                        help="Simulated binary crossover's eta: higher keeps children closer to their parents")
     parser.add_argument("--filters", type=int, default=4, help="Convolution filters; 16 hidden-layer inputs per filter")
     parser.add_argument("--hidden", type=int, nargs="*", default=list(DEFAULT_HIDDEN),
                         help="Hidden layer sizes in order, e.g. --hidden 32 32 (none given = no hidden layer)")
@@ -60,7 +62,7 @@ def parse_args():
                         help="How much each opponent's games count toward fitness, one per opponent, e.g. 0.8 0.1 0.1 "
                              "(default: equal)")
     parser.add_argument("--maps", nargs="+", default=DEFAULT_MAPS, help="8x8 maps networks play on")
-    parser.add_argument("--maps-per-network", type=int, default=2,
+    parser.add_argument("--maps-per-network", type=int, default=0,
                         help="How many of --maps each network plays, picked at random per network (0, or more than there "
                              "are maps: all of them)")
     parser.add_argument("--max-steps", type=int, default=2000, help="Step limit per game")
@@ -105,20 +107,41 @@ def cell_bins(cell, num_metrics, num_bins):
     return tuple(reversed(bins))
 
 
-def make_searcher(problem, num_bins, mutation_stdev, num_children):
+class FilledCellsCrossOver(SimulatedBinaryCrossOver):
+    """Simulated binary crossover whose tournaments only draw parents from MAP-Elites' filled cells.
+
+    EvoTorch's MAPElites keeps a network in every cell: an empty cell holds a copy of the population's first network
+    with that network's real fitness, and its tournaments draw from all of them. With few cells filled, most parents
+    would be that one copy. Set searcher once the MAPElites exists; until a cell is filled (generation 1's breeding),
+    tournaments draw from the whole population, the scored starting networks.
+    """
+    searcher = None
+
+    def _do(self, batch):
+        if self.searcher is not None:
+            filled = self.searcher.filled.as_subclass(torch.Tensor).nonzero().flatten()
+            if len(filled) > 0:
+                batch = batch[filled]
+        return super()._do(batch)
+
+
+def make_searcher(problem, num_bins, mutation_stdev, num_children, tournament_size, crossover_eta):
     """MAP-Elites over problem.metric_names, num_bins bins each, breeding num_children children (an even number) per
-    generation with the GA's operators.
+    generation with the GA's operators. Parents come from the filled cells only (FilledCellsCrossOver).
 
     re_evaluate=False: each elite keeps the score it won its cell with, so a generation costs num_children networks'
     games. Generation 1 also scores the starting networks, one per cell, which GameProblem samples around its
     init_center.
     """
     grid = make_feature_grid(len(problem.metric_names), num_bins)
-    return MAPElites(problem, feature_grid=grid, re_evaluate=False, operators=[
-        SimulatedBinaryCrossOver(problem, tournament_size=TOURNAMENT_SIZE, eta=CROSSOVER_ETA,
-                                 num_children=num_children),
+    crossover = FilledCellsCrossOver(problem, tournament_size=tournament_size, eta=crossover_eta,
+                                     num_children=num_children)
+    searcher = MAPElites(problem, feature_grid=grid, re_evaluate=False, operators=[
+        crossover,
         GaussianMutation(problem, stdev=mutation_stdev),
     ])
+    crossover.searcher = searcher
+    return searcher
 
 
 def filled_elites(searcher):
@@ -236,6 +259,10 @@ def validate_args(args):
         make_metric(name)  # Stop on a misspelled metric now too
     if args.children < 2 or args.children % 2:
         sys.exit("--children must be an even number, at least 2 (crossover makes children in pairs).")
+    if args.tournament_size < 1:
+        sys.exit("--tournament-size must be at least 1.")
+    if args.crossover_eta <= 0:
+        sys.exit("--crossover-eta must be positive.")
     if args.bins < 1:
         sys.exit("--bins must be at least 1.")
     if args.maps_per_network < 0:
@@ -306,7 +333,8 @@ def main():
     print(f"{network.num_params()} weights, map-elites, {args.bins ** len(args.metrics)} cells over "
           f"{', '.join(args.metrics)}", flush=True)
     try:
-        evolve(args, make_searcher(problem, args.bins, args.stdev_init, args.children), problem, log)
+        evolve(args, make_searcher(problem, args.bins, args.stdev_init, args.children,
+                                            args.tournament_size, args.crossover_eta), problem, log)
     finally:
         problem.close()
         finish_wandb(wandb_run, log, run_dir)

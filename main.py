@@ -34,7 +34,7 @@ def make_env(player0, player1, map_path, max_steps):
     return MicroRTSBotVecEnv(ai1s=[player0], ai2s=[player1], **common)
 
 
-def play(player0, player1, map_path="maps/16x16/basesWorkers16x16.xml", max_steps=2000, render=True,
+def play(player0, player1, map_path="maps/8x8/basesWorkers8x8.xml", max_steps=2000, render=True,
          step_speed=0.0, verbose=True, recorder=None):
     """Play one game between player0 and player1 and return the winner (0, 1, or None for a draw/timeout).
 
