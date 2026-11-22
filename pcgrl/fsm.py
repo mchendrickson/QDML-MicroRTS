@@ -39,6 +39,12 @@ ACTIONS = (
     + [("delete_edge", i, j) for i, j in itertools.permutations(range(MAX_NODES), 2)]
     + [("stop",)]
 )
+BIAS = FEATURES.index("bias")  # Always 1: "bias > t" always holds (an unconditional transition), "bias < t" never does
+
+
+def never_fires(feature, op):
+    """True for a condition that can never hold ("bias < t"), so an edge with it would be dead."""
+    return feature == BIAS and OPS[op] == "<"
 
 
 @dataclass(frozen=True)
@@ -96,7 +102,10 @@ class FSMRepresentation(Representation):
         alive = [i for i in range(MAX_NODES) if fsm.exists(i)]
         for i, j in itertools.permutations(alive, 2):
             if rng.random() < 0.3:
-                fsm.edges[i, j] = [rng.integers(len(FEATURES)), rng.integers(len(OPS)), rng.integers(len(THRESHOLDS))]
+                feature, op = rng.integers(len(FEATURES)), rng.integers(len(OPS))
+                if never_fires(feature, op):
+                    op = OPS.index(">")
+                fsm.edges[i, j] = [feature, op, rng.integers(len(THRESHOLDS))]
         return fsm
 
     def seed_structures(self):
@@ -148,7 +157,8 @@ class FSMRepresentation(Representation):
                 mask[index] = fsm.exists(i) and fsm.nodes[i, a] != v  # Only real changes
             elif kind == "add_edge":
                 i, j, *condition = args
-                mask[index] = fsm.exists(i) and fsm.exists(j) and list(fsm.edges[i, j]) != condition
+                mask[index] = (fsm.exists(i) and fsm.exists(j) and list(fsm.edges[i, j]) != condition
+                               and not never_fires(*condition[:2]))
             elif kind == "delete_edge":
                 mask[index] = fsm.edges[args[0], args[1], 0] != NO
             else:  # stop
