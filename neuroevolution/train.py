@@ -41,7 +41,7 @@ def parse_args():
     parser.add_argument("--children", type=int, default=24,
                         help="Children bred and scored per generation; must be even. A multiple of --num-workers keeps "
                              "every worker busy (generation 1 also scores one starting network per cell)")
-    parser.add_argument("--stdev-init", type=float, default=0.1,
+    parser.add_argument("--stdev-init", type=float, default=0.025,
                         help="Spread of the starting networks around PyTorch's initial weights, and the mutation size")
     parser.add_argument("--tournament-size", type=int, default=4,
                         help="Each parent is the fittest of this many elites drawn at random from the filled cells "
