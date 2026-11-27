@@ -15,7 +15,7 @@ runs_dir: runs                # Where run folders are written
 logger: tensorboard           # Where metrics are logged: tensorboard or wandb
 wandb_project: pcgrl          # wandb project (with logger: wandb)
 wandb_entity: null            # wandb team or user (null = your default entity)
-representation: pcgrl.fsm:FSMRepresentation  # Representation subclass to build controllers with, as module:Class
+representation: fsm           # fsm or utility, or a Representation subclass as module:Class
 
 # Evaluation (EvaluateIndividual): every structure plays every opponent on maps_per_eval random maps, reps times
 num_workers: null             # Processes playing games in parallel (null = one per CPU core; 0 = main process)

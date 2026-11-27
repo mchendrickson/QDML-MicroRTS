@@ -6,6 +6,7 @@ Run from the repository root:
     .venv/bin/python -m pcgrl.dqn --config pcgrl/configs/dqn.yaml
     .venv/bin/tensorboard --logdir runs
     .venv/bin/python -m pcgrl.dqn --config pcgrl/configs/dqn.yaml --logger wandb   # log to Weights & Biases
+    .venv/bin/python -m pcgrl.dqn --representation utility   # build utility systems instead of FSMs
 
 Writes TensorBoard or wandb logs, the settings (args.json), the Q-network (generator.pt), the archive (archive.pkl) and
 every evaluated structure (evaluations.pkl) to runs/<run name>/.
@@ -29,7 +30,7 @@ from gym_microrts import microrts_ai
 from pcgrl.archive import Archive
 from pcgrl.evaluate import DEFAULT_MAPS, EvaluatorPool
 from pcgrl.pcgrl_env import ControllerGenVecEnv
-from pcgrl.common import load_representation, log_archive, make_writer, optional_float, optional_int
+from pcgrl.common import REPRESENTATIONS, load_representation, log_archive, make_writer, optional_float, optional_int
 
 
 def parse_args():
@@ -46,8 +47,9 @@ def parse_args():
                         help="Where metrics are logged")
     parser.add_argument("--wandb-project", default="qdml-microrts", help="wandb project (with --logger wandb)")
     parser.add_argument("--wandb-entity", default=None, help="wandb team or user (default: your default entity)")
-    parser.add_argument("--representation", default="pcgrl.fsm:FSMRepresentation",
-                        help="Representation subclass to build controllers with, as module:Class")
+    parser.add_argument("--representation", default="fsm",
+                        help=f"Representation to build controllers with: {', '.join(REPRESENTATIONS)}, or a "
+                             "Representation subclass as module:Class")
 
     # Evaluation (EvaluateIndividual)
     parser.add_argument("--num-workers", type=int, default=None,
@@ -136,6 +138,15 @@ def parse_args():
         args.num_workers = os.cpu_count()
     if args.save_interval is None:
         args.save_interval = 2 * args.max_edits
+    # generator names the representation in the run name and wandb tags
+    paths = {path: name for name, path in REPRESENTATIONS.items()}
+    if args.representation in REPRESENTATIONS:
+        args.generator = args.representation
+        args.representation = REPRESENTATIONS[args.generator]
+    elif ":" in args.representation:
+        args.generator = paths.get(args.representation, args.representation.rpartition(":")[2])
+    else:
+        parser.error(f"--representation must be one of {', '.join(REPRESENTATIONS)} or module:Class")
     return args
 
 
@@ -198,7 +209,7 @@ class ReplayBuffer:
 
 def main():
     args = parse_args()
-    run_name = f"{args.exp_name}__{args.seed}__{int(time.time())}"
+    run_name = f"{args.exp_name}__{args.generator}__{args.seed}__{int(time.time())}"
     run_dir = os.path.join(args.runs_dir, run_name)
     writer = make_writer(args, run_name, run_dir)
     writer.add_text("hyperparameters",
