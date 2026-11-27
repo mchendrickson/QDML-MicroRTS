@@ -30,8 +30,13 @@ maps:                         # basesWorkers8x8 and variants B-J (A is identical
   - maps/8x8/basesWorkers8x8H.xml
   - maps/8x8/basesWorkers8x8I.xml
   - maps/8x8/basesWorkers8x8J.xml
+  - maps/8x8/basesWorkers8x8Obstacle.xml
 opponents:                    # microrts_ai bot names
   - lightRushAI
+  - POHeavyRush
+  - PORangedRush
+  - workerRushAI
+  - coacAI
 maps_per_eval: 1              # Maps drawn at random for each structure (null = every map)
 reps: 1                       # Games per (map, opponent); games against a bot are deterministic, so keep 1
 max_steps: 1000               # Step limit per game
@@ -44,10 +49,10 @@ bins: 5                       # Archive bins per descriptor; odd, so bin centres
 random_init: 20               # Random structures to seed the archive with (R_M)
 max_edits: 32                 # Edit actions allowed per episode
 
-# Run length: set total_evaluations to compare methods and seeds on the same budget of games
-total_evaluations: null       # Stop after this many structures are evaluated, seeds included (replaces total_timesteps)
+# Run length: total_evaluations gives methods and seeds the same budget of games
+total_evaluations: 20000      # Stop after this many structures are evaluated, seeds included (null = use total_timesteps)
 snapshots: 10                 # With total_evaluations: archive snapshots saved, evenly spaced over the budget
-total_timesteps: 50000        # Total edit steps over all envs (ignored with total_evaluations)
+total_timesteps: 50000        # Total edit steps over all envs (only with total_evaluations: null)
 save_interval: null           # Steps per env between saves (null = 2 * max_edits)
 
 # DQN (CleanRL defaults unless noted)

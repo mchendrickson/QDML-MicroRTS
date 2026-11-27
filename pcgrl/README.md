@@ -17,7 +17,7 @@ is evaluated and offered to the archive, so training the generator *is* the MAP-
 Run from the repository root:
 
 ```
-.venv/bin/python -m pcgrl.ppo --num-envs 4 --total-evaluations 5000
+.venv/bin/python -m pcgrl.ppo --num-envs 4 --total-evaluations 20000
 .venv/bin/tensorboard --logdir runs
 ```
 
@@ -31,15 +31,15 @@ Smoke test (about 15 s):
 .venv/bin/python -m pcgrl.ppo --max-edits 16 --total-evaluations 40 --random-init 8
 ```
 
-Settings can also come from a YAML file. `pcgrl/configs/default.yaml` lists every setting with its default; copy
+Settings can also come from a YAML file. `pcgrl/configs/ppo.yaml` lists every setting with its default; copy
 it for an experiment and edit the copy. Flags given on the command line override the file, and a misspelled key is
 an error:
 
 ```
-.venv/bin/python -m pcgrl.ppo --config pcgrl/configs/default.yaml --seed 2
+.venv/bin/python -m pcgrl.ppo --config pcgrl/configs/ppo.yaml --seed 2
 ```
 
-A run stops after an evaluation budget (`--total-evaluations`, default 5000) rather than a number of edit steps, so
+A run stops after an evaluation budget (`--total-evaluations`, default 20000) rather than a number of edit steps, so
 different methods and seeds play the same number of games. A generator that learns shorter episodes would otherwise
 get more evaluations from the same edit steps. To stop after edit steps instead:
 
@@ -106,7 +106,7 @@ ControllerGenVecEnv ◀──fitness, descriptors── EvaluatorPool ──▶ 
 | `ppo.py` | Train the generator with PPO: seeding, the PPO loop and checkpoints. |
 | `dqn.py` | The same with DQN instead of PPO (`QNetwork`, replay buffer). |
 | `common.py` | Shared by `ppo.py` and `dqn.py`: built-in `REPRESENTATIONS`, option types, loading a representation, TensorBoard/wandb logging. |
-| `configs/default.yaml` | Every `ppo.py` setting with its default, for `--config`. |
+| `configs/ppo.yaml` | Every `ppo.py` setting with its default, for `--config`. |
 | `configs/dqn.yaml` | The same for `dqn.py`. |
 
 Outside this folder:
@@ -164,7 +164,7 @@ features or Intent fields belong in `agents/controller_agent.py` and are shared 
 | `--target-win-rate` | none | Make fitness peak at this win rate instead of the maximum (only with `--min-win-rate none`). |
 | `--bins`, `--random-init`, `--max-edits` | 5, 20, 32 | Bins per descriptor (odd; see below), random seeds, and edits per episode. |
 | `--num-envs`, `--num-workers` | 4, CPU cores | Parallel generator episodes, and processes playing games (each game is a separate task; 0 = play in the main process). |
-| `--total-evaluations`, `--snapshots` | 5000, 10 | Stop after this many structures have been evaluated (seeds included; `none` = use `--total-timesteps`), and how many archive snapshots to save over that budget. |
+| `--total-evaluations`, `--snapshots` | 20000, 10 | Stop after this many structures have been evaluated (seeds included; `none` = use `--total-timesteps`), and how many archive snapshots to save over that budget. |
 | `--total-timesteps`, `--num-steps` | 50000, 2·max-edits | Total edit steps (only with `--total-evaluations none`) and the rollout length. |
 
 `python -m pcgrl.ppo --help` lists the full set, including the PPO hyperparameters.

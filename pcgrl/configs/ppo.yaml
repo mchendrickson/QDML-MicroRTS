@@ -1,7 +1,7 @@
 # Settings for pcgrl.ppo. Run from the repository root:
 #
-#   .venv/bin/python -m pcgrl.ppo --config pcgrl/configs/default.yaml
-#   .venv/bin/python -m pcgrl.ppo --config pcgrl/configs/default.yaml --seed 2   # flags override the file
+#   .venv/bin/python -m pcgrl.ppo --config pcgrl/configs/ppo.yaml
+#   .venv/bin/python -m pcgrl.ppo --config pcgrl/configs/ppo.yaml --seed 2   # flags override the file
 #
 # Keys are the flag names with "_" for "-" (as in a run's args.json). Leave a key out to use its default from
 # `python -m pcgrl.ppo --help`. null = unset. These values match those defaults.
@@ -50,7 +50,7 @@ random_init: 20               # Random structures to seed the archive with (R_M)
 max_edits: 32                 # Edit actions allowed per episode
 
 # Run length: total_evaluations gives methods and seeds the same budget of games
-total_evaluations: 5000       # Stop after this many structures are evaluated, seeds included (null = use total_timesteps)
+total_evaluations: 20000      # Stop after this many structures are evaluated, seeds included (null = use total_timesteps)
 snapshots: 10                 # With total_evaluations: archive snapshots saved, evenly spaced over the budget
 total_timesteps: 50000        # Total edit steps over all envs (only with total_evaluations: null)
 

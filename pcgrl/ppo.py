@@ -2,9 +2,9 @@
 PPO follows CleanRL's single-file ppo.py (https://docs.cleanrl.dev/rl-algorithms/ppo/), with invalid action masking.
 Run from the repository root:
 
-    .venv/bin/python -m pcgrl.ppo --config pcgrl/configs/default.yaml
+    .venv/bin/python -m pcgrl.ppo --config pcgrl/configs/ppo.yaml
     .venv/bin/tensorboard --logdir runs
-    .venv/bin/python -m pcgrl.ppo --config pcgrl/configs/default.yaml --logger wandb   # log to Weights & Biases
+    .venv/bin/python -m pcgrl.ppo --config pcgrl/configs/ppo.yaml --logger wandb   # log to Weights & Biases
     .venv/bin/python -m pcgrl.ppo --representation utility   # build utility systems instead of FSMs
 
 Writes TensorBoard or wandb logs, the settings (args.json), the generator (generator.pt), the archive (archive.pkl) and every
@@ -36,7 +36,7 @@ def parse_args():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     flag = argparse.BooleanOptionalAction
     parser.add_argument("--config", default=None,
-                        help="YAML file of settings (e.g. pcgrl/configs/default.yaml); flags given here override it")
+                        help="YAML file of settings (e.g. pcgrl/configs/ppo.yaml); flags given here override it")
     parser.add_argument("--exp-name", default="pcgrl", help="Name used in the run folder")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--torch-deterministic", action=flag, default=True)
@@ -77,7 +77,7 @@ def parse_args():
     parser.add_argument("--max-edits", type=int, default=32, help="Edit actions allowed per episode")
 
     # Run length
-    parser.add_argument("--total-evaluations", type=optional_int, default=5000,
+    parser.add_argument("--total-evaluations", type=optional_int, default=20000,
                         help="Stop after this many structures have been evaluated, seeds included, so methods and "
                              "seeds are compared on the same budget of games (none = stop after --total-timesteps)")
     parser.add_argument("--snapshots", type=int, default=10,

@@ -76,14 +76,14 @@ def parse_args():
     parser.add_argument("--max-edits", type=int, default=32, help="Edit actions allowed per episode")
 
     # Run length
-    parser.add_argument("--total-evaluations", type=int, default=None,
-                        help="Stop after this many structures have been evaluated, seeds included (replaces "
-                             "--total-timesteps). Use it to compare methods on the same budget of games")
+    parser.add_argument("--total-evaluations", type=optional_int, default=20000,
+                        help="Stop after this many structures have been evaluated, seeds included, so methods and "
+                             "seeds are compared on the same budget of games (none = stop after --total-timesteps)")
     parser.add_argument("--snapshots", type=int, default=10,
                         help="With --total-evaluations: save the archive this many times, evenly spaced over the "
                              "budget")
     parser.add_argument("--total-timesteps", type=int, default=50_000,
-                        help="Total edit steps, over all envs (ignored with --total-evaluations)")
+                        help="Total edit steps, over all envs (only with --total-evaluations none)")
     parser.add_argument("--save-interval", type=int, default=None,
                         help="Steps per env between saving the network, archive and evaluations, and logging SPS "
                              "(default: 2 * --max-edits, as often as ppo.py saves)")
