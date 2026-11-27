@@ -45,7 +45,7 @@ min_win_rate: null            # null = elites are compared by win rate. A value 
 target_win_rate: null         # Make fitness peak at this win rate (only with min_win_rate: null)
 
 # MAP-Elites and the generator env
-bins: 5                       # Archive bins per descriptor; odd, so bin centres include -1, 0 and 1
+bins: 3                       # Archive bins per descriptor; odd, so bin centres include -1, 0 and 1
 random_init: 20               # Random structures to seed the archive with (R_M)
 max_edits: 32                 # Edit actions allowed per episode
 

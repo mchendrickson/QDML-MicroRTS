@@ -71,7 +71,7 @@ def parse_args():
                              "--min-win-rate none)")
 
     # MAP-Elites and the generator env
-    parser.add_argument("--bins", type=int, default=5,
+    parser.add_argument("--bins", type=int, default=3,
                         help="Archive bins per descriptor; odd, so that bin centres include -1, 0 and 1")
     parser.add_argument("--random-init", type=int, default=20, help="Random structures to seed the archive with (R_M)")
     parser.add_argument("--max-edits", type=int, default=32, help="Edit actions allowed per episode")
