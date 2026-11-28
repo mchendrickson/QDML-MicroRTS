@@ -1,4 +1,4 @@
-"""Evolve a grid of ObsNetwork play styles with MAP-Elites (EvoTorch), playing them against opponents. Run from the
+"""Evolve a grid of GridObsNetwork play styles with MAP-Elites (EvoTorch), playing them against opponents. Run from the
 repository root:
 
     .venv/Scripts/python -m neuroevolution.train --metrics HeavyVsLight WorkersVsCombatants --bins 5 --generations 20
@@ -28,12 +28,12 @@ from evotorch.operators import GaussianMutation, SimulatedBinaryCrossOver
 
 from neuroevolution.evaluate import (DEFAULT_MAPS, DEFAULT_OPPONENTS, SELF_PLAY, GameProblem, all_metric_names,
                                      make_metric, make_opponent)
-from neuroevolution.network import DEFAULT_HIDDEN, PACKAGE_DIR, ObsNetwork, network_from_params, save_network
+from neuroevolution.network import DEFAULT_FILTERS, PACKAGE_DIR, GridObsNetwork, network_from_params, save_network
 
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--exp-name", default="evoV2", help="Name used in the run folder")
+    parser.add_argument("--exp-name", default="evoV3", help="Name used in the run folder")
     parser.add_argument("--seed", type=int, default=1, help="Seeds evolution. Games against a random bot still vary")
     parser.add_argument("--runs-dir", default=os.path.join(PACKAGE_DIR, "runs"),
                         help="Where run folders are written (default: neuroevolution/runs, wherever training is started)")
@@ -48,9 +48,8 @@ def parse_args():
                              "(higher = fitter parents, less exploration)")
     parser.add_argument("--crossover-eta", type=float, default=8.0,
                         help="Simulated binary crossover's eta: higher keeps children closer to their parents")
-    parser.add_argument("--filters", type=int, default=4, help="Convolution filters; 16 hidden-layer inputs per filter")
-    parser.add_argument("--hidden", type=int, nargs="*", default=list(DEFAULT_HIDDEN),
-                        help="Hidden layer sizes in order, e.g. --hidden 32 32 (none given = no hidden layer)")
+    parser.add_argument("--filters", type=int, default=DEFAULT_FILTERS,
+                        help="Channels in each 3x3 convolution layer (the 1x1 output layer always has 78)")
     parser.add_argument("--opponents", nargs="+", default=list(DEFAULT_OPPONENTS),
                         help="Opponents every network plays: \"random\" (Python RandomAgent), microrts_ai bot names, or "
                              f"\"{SELF_PLAY}\" (self-play: a network from the self-play pool, see --self-play-min). "
@@ -335,7 +334,7 @@ def main():
     run_name, run_dir = make_run_dir(args)
     seed_everything(args.seed)
 
-    network = ObsNetwork(filters=args.filters, hidden=args.hidden)  # PyTorch's own initial weights are the start point
+    network = GridObsNetwork(filters=args.filters)  # PyTorch's own initial weights are the start point
     wandb_run = start_wandb(args, run_name, run_dir, network)
     problem = GameProblem(network.config, args.opponents, args.maps, args.max_steps, args.num_workers,
                           init_center=network.get_params(), init_stdev=args.stdev_init, seed=args.seed,

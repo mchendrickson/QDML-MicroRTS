@@ -12,7 +12,7 @@ from diversity import GameRecorder, Metric, diversity_metrics
 from diversity.diversity_metrics import (BARRACKS_PLANE, WORKER_PLANE, count_produced, get_all_combat_units,
                                          resources_generated)
 from main import play
-from neuroevolution.network import ObsNetwork, ObsNetworkAgent, network_from_params
+from neuroevolution.network import GridObsNetwork, GridObsNetworkAgent, network_from_params
 
 DEFAULT_MAPS = ["maps/8x8/basesWorkers8x8.xml",
                 "maps/8x8/basesWorkers8x8B.xml",
@@ -96,14 +96,14 @@ def evaluate_params(params, map_paths, self_play_params=None, *, config, opponen
     self_play_params: needed when opponents includes SELF_PLAY. One weight vector per map in map_paths: the self-play
                       opponent the network meets on that map (picked from the self-play pool by GameProblem).
     """
-    agent = ObsNetworkAgent(network_from_params(config, params))
+    agent = GridObsNetworkAgent(network_from_params(config, params))
     fitnesses = np.zeros((len(map_paths), len(opponents)))
     trajectories = []  # The network's side of every game
     bot_wins = {name: 0 for name in opponents if name != SELF_PLAY}
     for i, map_path in enumerate(map_paths):
         for j, name in enumerate(opponents):
             if name == SELF_PLAY:
-                opponent = ObsNetworkAgent(network_from_params(config, self_play_params[i]))
+                opponent = GridObsNetworkAgent(network_from_params(config, self_play_params[i]))
             else:
                 opponent = make_opponent(name)
             recorder = GameRecorder()
@@ -123,7 +123,7 @@ def init_worker():
 
 
 class GameProblem(Problem):
-    """The EvoTorch problem: maximise the fitness of an ObsNetwork's weights, playing a batch's games in parallel.
+    """The EvoTorch problem: maximise the fitness of a GridObsNetwork's weights, playing a batch's games in parallel.
 
     Each process can host only one JVM, so parallel games need processes. EvoTorch's own num_actors would start them
     with ray; a plain process pool does the same job with less to go wrong. num_workers=0 plays in this process.
@@ -161,7 +161,7 @@ class GameProblem(Problem):
         self.self_play_pool = [np.asarray(init_center, dtype=np.float32)]  # Until the first generation has elites
         self.rng = np.random.default_rng(seed)  # Picks each network's maps and self-play opponents
         self.bot_wins = {}  # Weights (as bytes) -> that network's {scripted opponent: games won}; see bot_record
-        super().__init__("max", solution_length=ObsNetwork(**network_config).num_params(), dtype=torch.float32,
+        super().__init__("max", solution_length=GridObsNetwork(**network_config).num_params(), dtype=torch.float32,
                          seed=seed, eval_data_length=len(self.metric_names))
         # "spawn" starts each worker fresh, so no JVM state is copied from this process
         self.pool = (mp.get_context("spawn").Pool(num_workers, initializer=init_worker) if num_workers > 0

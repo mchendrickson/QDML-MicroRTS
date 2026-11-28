@@ -3,11 +3,12 @@
 Evolves the weights of a fixed network with EvoTorch and plays it against baseline agents:
 
 ```
-(8, 8, 27) → convolution unit → (4, 4, filters) → flatten → hidden layers → 78 scores → one legal action per unit
+(8, 8, 27) → 3x3 conv → 3x3 conv → 1x1 conv → (8, 8, 78) → 78 scores per cell → one legal action per unit
 ```
 
-`--hidden` sets the hidden layer sizes (default `32 32 32`). EvoTorch evolves one flat vector of weights (about 7,200
-with the defaults), so the network's shape never changes.
+This is the Gridnet design from Gym-µRTS (Huang et al., 2021): the map stays 8x8 through every layer, so each unit's
+scores come from the 5x5 square around it. `--filters` sets the channels in the 3x3 layers (default 3). EvoTorch evolves
+one flat vector of weights (1,128 with the defaults), so the network's shape never changes.
 
 ## MAP-Elites
 
@@ -58,7 +59,7 @@ Add `--wandb` to also log each generation's fitness to Weights & Biases (project
 setting, and the networks and `history.csv` are uploaded when training ends or stops.
 
 Training draws its maps from the 11 `maps/8x8/basesWorkers8x8*.xml` maps by default, and `--maps`/`--map` must be 8x8 maps: the
-convolution reads 2x2 patches, so the map becomes a 4x4 grid. Opponents are `random` (the Python `RandomAgent`), the name of a bot in `gym_microrts.microrts_ai`, or (training only)
+network checks for an 8x8 observation. Opponents are `random` (the Python `RandomAgent`), the name of a bot in `gym_microrts.microrts_ai`, or (training only)
 `self`. Training's default is `lightRushAI POHeavyRush POWorkerRush PORangedRush coacAI self`, weighted equally. `play` shows the game at 50 steps per second; set `--step-speed`
 to change that (lower is slower, 0 is as fast as possible), or use `--no-render` to hide the game window.
 Add `--record` to save each game as an animated GIF in `recordings/` (or `--record <dir>`), played back at
@@ -68,7 +69,7 @@ Add `--record` to save each game as an animated GIF in `recordings/` (or `--reco
 
 | File | Contents |
 |---|---|
-| `network.py` | `ObsNetwork`, `ObsNetworkAgent`, `outputs_to_actions`, and saving and loading networks. |
+| `network.py` | `GridObsNetwork`, `GridObsNetworkAgent`, `outputs_to_actions`, and saving and loading networks. |
 | `evaluate.py` | `game_fitness`, `evaluate_params` and `GameProblem`, the EvoTorch problem that plays a generation's games in parallel. |
 | `train.py` | The training script: the MAP-Elites grid and searcher, logging, and the self-play pool. |
 | `play.py` | The script that plays a network against a baseline agent. |
@@ -108,7 +109,9 @@ Fitness against the pool isn't stable: the pool gets stronger as evolution goes 
 
 - **Games run in a process pool, not EvoTorch's ray actors.** Each process can host only one JVM. `GameProblem` sends
   each worker a plain array of weights.
-- **All units share one set of scores.** The network sees the whole map once per step, so units only choose differently
-  when different options are legal for them.
+- **Each unit only sees nearby cells.** A cell's scores come from the 5x5 square around it, so a unit can't react to
+  anything further away, such as the enemy base across the map.
+- **Runs from the old network don't load.** Networks saved before the Gridnet change have a `hidden` setting that
+  `GridObsNetwork` doesn't take.
 - **Fitness is noisy.** Against a random bot, `best_network.pt` may just have been lucky.
 - **It rewards winning and producing.** The project's target of about a 50% win rate isn't built into the fitness.

@@ -16,7 +16,7 @@ import sys
 from diversity.recorder import FrameRecorder
 from main import play
 from neuroevolution.evaluate import DEFAULT_MAPS, SELF_PLAY, make_opponent
-from neuroevolution.network import RUNS_DIRS, ObsNetwork, ObsNetworkAgent, load_network
+from neuroevolution.network import RUNS_DIRS, GridObsNetwork, GridObsNetworkAgent, load_network
 
 DEFAULT_OPPONENTS = ["lightRushAI", "POHeavyRush", "POWorkerRush", "PORangedRush", "coacAI"]
 
@@ -70,8 +70,8 @@ def main():
         network = load_network(network_path)
     else:
         print("Run: none (untrained network)", flush=True)
-        network = ObsNetwork()
-    agent = ObsNetworkAgent(network)
+        network = GridObsNetwork()
+    agent = GridObsNetworkAgent(network)
     run_name = run_label(os.path.abspath(network_path)) if network_path else "untrained"
     if network_path and os.path.basename(os.path.dirname(os.path.abspath(network_path))) == "elites":
         run_name += "_" + os.path.splitext(os.path.basename(network_path))[0]  # Which MAP-Elites cell
