@@ -83,12 +83,14 @@ makes `lightRushAI` count for 80%). Each game scores (the constants are at the t
 
 ```
 result (win +20, or +60 against coacAI; draw +10; loss 0)
-+ 1 per resource harvested + 0.1 per worker produced + 0.5 per building constructed + 4 per combat unit produced
++ production, capped at 8: 0.1 per resource harvested + 0.1 per worker produced + 0.5 per building constructed
+  + 4 per combat unit produced
 ```
 
 A win against coacAI, the 2020 µRTS competition winner, is worth 3x a win against any other opponent, so a network that
-beats it is less likely to lose its cell to one that only builds more. Nothing is capped, so production can still outweigh the
-result: a loss with 4 combat units and 5 resources harvested scores 21, more than a win with nothing built (20).
+beats it is less likely to lose its cell to one that only builds more. The production cap (`PRODUCTION_REWARD_LIMIT`) is
+below the 10-point gap between results, so within a game any win outscores any draw and any draw any loss: production
+only separates games with the same result. Two combat units reach the cap on their own.
 
 ### Self-play
 

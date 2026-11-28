@@ -32,11 +32,14 @@ BASE_PLANE = 15  # Observation plane that is 1 where a unit is a base
 
 # Fitness for one game (game_fitness): the result, plus a reward for each thing the network did
 WIN_REWARD, DRAW_REWARD, LOSS_REWARD = 20.0, 10.0, 0.0  # A coacAI win gets COACAI_WIN_MULTIPLIER x WIN_REWARD
-RESOURCE_REWARD = 1  # Per resource harvested (returned to the network's bank)
+RESOURCE_REWARD = 0.1  # Per resource harvested (returned to the network's bank)
 WORKER_REWARD = 0.1  # Per worker produced
 BUILDING_REWARD = 0.5  # Per building (base or barracks) constructed
 COMBAT_UNIT_REWARD = 4.0  # Per light, heavy or ranged unit produced
 COACAI_WIN_MULTIPLIER = 3  # A win against coacAI scores this many times WIN_REWARD
+# A game's production reward (resources, workers, buildings and combat units together) never exceeds this. It's below
+# the 10-point gap between results, so production never lifts a loss above a draw or a draw above a win.
+PRODUCTION_REWARD_LIMIT = 8.0
 
 
 def make_opponent(name, seed=0):
@@ -70,8 +73,9 @@ def make_metric(name):
 
 def game_fitness(trajectory, opponent_name):
     """Score one game against opponent_name: +20 for a win (COACAI_WIN_MULTIPLIER times that, 60, against coacAI),
-    +10 for a draw (including hitting max_steps), 0 for a loss, plus +1 per resource harvested, +0.1 per worker
-    produced, +0.5 per building constructed and +4 per combat unit produced.
+    +10 for a draw (including hitting max_steps), 0 for a loss, plus a production reward: +0.1 per resource
+    harvested, +0.1 per worker produced, +0.5 per building constructed and +4 per combat unit produced, capped at
+    PRODUCTION_REWARD_LIMIT (8) per game.
 
     Units and buildings count when they appear on the map (count_produced), so the starting base and workers don't.
     """
@@ -79,11 +83,13 @@ def game_fitness(trajectory, opponent_name):
     # result already holds one WIN_REWARD, so a coacAI win adds the other (COACAI_WIN_MULTIPLIER - 1)
     result += WIN_REWARD * (COACAI_WIN_MULTIPLIER - 1) if trajectory.won and opponent_name == "coacAI" else 0
     buildings = count_produced(trajectory, BASE_PLANE) + count_produced(trajectory, BARRACKS_PLANE)
-    return (result
-            + RESOURCE_REWARD * resources_generated(trajectory)
-            + WORKER_REWARD * count_produced(trajectory, WORKER_PLANE)
-            + BUILDING_REWARD * buildings
-            + COMBAT_UNIT_REWARD * get_all_combat_units(trajectory))
+    production_reward = min(PRODUCTION_REWARD_LIMIT,
+                            RESOURCE_REWARD * resources_generated(trajectory)
+                            + WORKER_REWARD * count_produced(trajectory, WORKER_PLANE)
+                            + BUILDING_REWARD * buildings
+                            + COMBAT_UNIT_REWARD * get_all_combat_units(trajectory))
+    result += production_reward
+    return result
 
 
 def evaluate_params(params, map_paths, self_play_params=None, *, config, opponents, max_steps, metric_names,
