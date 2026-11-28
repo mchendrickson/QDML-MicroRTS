@@ -36,7 +36,8 @@ RESOURCE_REWARD = 1  # Per resource harvested (returned to the network's bank)
 WORKER_REWARD = 0.1  # Per worker produced
 BUILDING_REWARD = 0.5  # Per building (base or barracks) constructed
 COMBAT_UNIT_REWARD = 4.0  # Per light, heavy or ranged unit produced
-COACAI_WIN_MULTIPLIER = 3 # How much to add to the score if we beat coacAI
+COACAI_WIN_MULTIPLIER = 3  # How much to add to the score if we beat coacAI
+
 
 def make_opponent(name, seed=0):
     """The opponent called name: "random" (Python RandomAgent), or the name of a Java bot in microrts_ai.
@@ -75,7 +76,7 @@ def game_fitness(trajectory, opponent_name):
     Units and buildings count when they appear on the map (count_produced), so the starting base and workers don't.
     """
     result = WIN_REWARD if trajectory.won else DRAW_REWARD if trajectory.winner is None else LOSS_REWARD
-    result += WIN_REWARD * COACAI_WIN_MULTIPLIER - 1 if trajectory.won and opponent_name == "coacAI" else 0  # A coacAI win is worth more based on the multiplier
+    result += WIN_REWARD * (COACAI_WIN_MULTIPLIER - 1) if trajectory.won and opponent_name == "coacAI" else 0  # A coacAI win is worth more based on the multiplier
     buildings = count_produced(trajectory, BASE_PLANE) + count_produced(trajectory, BARRACKS_PLANE)
     return (result
             + RESOURCE_REWARD * resources_generated(trajectory)
