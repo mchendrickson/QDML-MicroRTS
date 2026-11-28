@@ -42,10 +42,11 @@ def parse_args():
                         help="Children bred and scored per generation; must be even. A multiple of --num-workers keeps "
                              "every worker busy (generation 1 also scores one starting network per cell)")
     parser.add_argument("--stdev-init", type=float, default=0.025,
-                        help="Spread of the starting networks around PyTorch's initial weights, and the mutation size")
+                        help="Mutation size: the standard deviation of the Gaussian noise added to each child's weights "
+                             "(starting networks are independent PyTorch initializations, so this doesn't affect them)")
     parser.add_argument("--tournament-size", type=int, default=1,
                         help="Each parent is the fittest of this many elites drawn at random from the filled cells "
-                             "(higher = fitter parents, less exploration)")
+                             "(1 = uniform, as in standard MAP-Elites; higher = fitter parents, less exploration)")
     parser.add_argument("--crossover-eta", type=float, default=8.0,
                         help="Simulated binary crossover's eta: higher keeps children closer to their parents")
     parser.add_argument("--filters", type=int, default=DEFAULT_FILTERS,
@@ -129,8 +130,8 @@ def make_searcher(problem, num_bins, mutation_stdev, num_children, tournament_si
     generation with the GA's operators. Parents come from the filled cells only (FilledCellsCrossOver).
 
     re_evaluate=False: each elite keeps the score it won its cell with, so a generation costs num_children networks'
-    games. Generation 1 also scores the starting networks, one per cell, which GameProblem samples around its
-    init_center.
+    games. Generation 1 also scores the starting networks, one per cell, each a freshly initialized network from
+    GameProblem._fill.
     """
     grid = make_feature_grid(len(problem.metric_names), num_bins)
     crossover = FilledCellsCrossOver(problem, tournament_size=tournament_size, eta=crossover_eta,

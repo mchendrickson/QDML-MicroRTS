@@ -132,8 +132,8 @@ class GameProblem(Problem):
     Each process can host only one JVM, so parallel games need processes. EvoTorch's own num_actors would start them
     with ray; a plain process pool does the same job with less to go wrong. num_workers=0 plays in this process.
 
-    New networks that EvoTorch asks the problem for (MAP-Elites' starting networks) are sampled from a Gaussian around
-    init_center with spread init_stdev.
+    New networks that EvoTorch asks the problem for (MAP-Elites' starting networks) are each a freshly built
+    GridObsNetwork, so every one has its own PyTorch initial weights (see _fill).
 
     metric_names: the diversity metrics (in diversity.diversity_metrics) every network is also scored with, at least
                   one. Their scores go in each solution's eval data, after the fitness, in this order.
@@ -172,9 +172,13 @@ class GameProblem(Problem):
                      else None)
 
     def _fill(self, values):
-        """Fill values, shape (n, num_params), with n new networks' weights."""
-        values.normal_(generator=self.generator)  # The problem's seeded random generator
-        values.mul_(self.init_stdev).add_(self.init_center)
+        """Fill values, shape (n, num_params), with n new networks' weights, writing into it in place.
+
+        Each row gets its own freshly built network, so the starting networks are independent rather than copies of
+        one network with noise added. Their weights come from PyTorch's global generator, seeded by --seed.
+        """
+        for row in values:  # Each row is a view into values, so copy_ fills values itself
+            row.copy_(torch.as_tensor(GridObsNetwork(**self.network_config).get_params(), dtype=torch.float32))
 
     def set_self_play_pool(self, pool):
         """Replace the self-play pool: a list of weight vectors, the networks later batches play as SELF_PLAY."""

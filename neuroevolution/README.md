@@ -19,12 +19,12 @@ no names, to use every metric defined there) is an axis of a grid, its [-1, 1] r
 cell; its fitness decides whether it takes the cell from the network there.
 
 Every generation, `--children` children (default 24; must be even) are bred with genetic-algorithm operators: two
-parents picked by tournament (the fittest of `--tournament-size` elites, default 4, drawn at random from the filled
-cells only), simulated binary crossover (spread set by `--crossover-eta`, default 8; higher keeps children closer to
-their parents), then Gaussian mutation of size
+parents picked by tournament (the fittest of `--tournament-size` elites drawn at random from the filled cells only;
+the default, 1, picks parents uniformly, as standard MAP-Elites does), simulated binary crossover (spread set by
+`--crossover-eta`, default 8; higher keeps children closer to their parents), then Gaussian mutation of size
 `--stdev-init`. A generation costs `--children` networks' games; a multiple of `--num-workers` keeps every worker busy.
-Generation 1 also scores the starting networks, one per cell (243 with 3 bins over 5 metrics), sampled around PyTorch's
-initial weights with that same spread. Elites keep the score they won their cell with rather than replaying their games,
+Generation 1 also scores the starting networks, one per cell (243 with 3 bins over 5 metrics), each a freshly
+initialized network, so they start out genuinely different rather than as copies of one network. Elites keep the score they won their cell with rather than replaying their games,
 so with noisy games a lucky network can hold a cell on one good score.
 
 ```
