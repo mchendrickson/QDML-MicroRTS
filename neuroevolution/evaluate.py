@@ -31,12 +31,12 @@ DEFAULT_OPPONENTS = ["lightRushAI", "POHeavyRush", "POWorkerRush", "PORangedRush
 BASE_PLANE = 15  # Observation plane that is 1 where a unit is a base
 
 # Fitness for one game (game_fitness): the result, plus a reward for each thing the network did
-WIN_REWARD, DRAW_REWARD, LOSS_REWARD = 20.0, 10.0, 0.0
-RESOURCE_REWARD = 1.0  # Per resource harvested (returned to the network's bank)
-WORKER_REWARD = 1.0  # Per worker produced
-BUILDING_REWARD = 0.2  # Per building (base or barracks) constructed
+WIN_REWARD, DRAW_REWARD, LOSS_REWARD = 20.0, 10.0, 0.0  # A win against coacAI gets 3x WIN_REWARD (see game_fitness)
+RESOURCE_REWARD = 1  # Per resource harvested (returned to the network's bank)
+WORKER_REWARD = 0.1  # Per worker produced
+BUILDING_REWARD = 0.5  # Per building (base or barracks) constructed
 COMBAT_UNIT_REWARD = 4.0  # Per light, heavy or ranged unit produced
-
+COACAI_WIN_MULTIPLIER = 3 # How much to add to the score if we beat coacAI
 
 def make_opponent(name, seed=0):
     """The opponent called name: "random" (Python RandomAgent), or the name of a Java bot in microrts_ai.
@@ -67,13 +67,15 @@ def make_metric(name):
     return getattr(diversity_metrics, name)()
 
 
-def game_fitness(trajectory):
-    """Score one game: +20 for a win, +10 for a draw (including hitting max_steps), 0 for a loss, plus +1 per resource
-    harvested, +1 per worker produced, +0.2 per building constructed and +4 per combat unit produced.
+def game_fitness(trajectory, opponent_name):
+    """Score one game against opponent_name: +20 for a win (+60 against coacAI), +10 for a draw (including hitting
+    max_steps), 0 for a loss, plus +1 per resource harvested, +0.1 per worker produced, +0.5 per building constructed
+    and +4 per combat unit produced.
 
     Units and buildings count when they appear on the map (count_produced), so the starting base and workers don't.
     """
     result = WIN_REWARD if trajectory.won else DRAW_REWARD if trajectory.winner is None else LOSS_REWARD
+    result += WIN_REWARD * COACAI_WIN_MULTIPLIER - 1 if trajectory.won and opponent_name == "coacAI" else 0  # A coacAI win is worth more based on the multiplier
     buildings = count_produced(trajectory, BASE_PLANE) + count_produced(trajectory, BARRACKS_PLANE)
     return (result
             + RESOURCE_REWARD * resources_generated(trajectory)
@@ -110,7 +112,7 @@ def evaluate_params(params, map_paths, self_play_params=None, *, config, opponen
             winner = play(agent, opponent, map_path=map_path, max_steps=max_steps, render=False,
                           verbose=False, recorder=recorder)
             trajectories.append(recorder.trajectories(winner)[0])
-            fitnesses[i, j] = game_fitness(trajectories[-1])
+            fitnesses[i, j] = game_fitness(trajectories[-1], name)
             if name != SELF_PLAY and trajectories[-1].won:
                 bot_wins[name] += 1
     fitness = float(np.average(fitnesses.mean(axis=0), weights=opponent_weights))

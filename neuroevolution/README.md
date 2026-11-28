@@ -7,8 +7,8 @@ Evolves the weights of a fixed network with EvoTorch and plays it against baseli
 ```
 
 This is the Gridnet design from Gym-µRTS (Huang et al., 2021): the map stays 8x8 through every layer, so each unit's
-scores come from the 5x5 square around it. `--filters` sets the channels in the 3x3 layers (default 3). EvoTorch evolves
-one flat vector of weights (1,128 with the defaults), so the network's shape never changes.
+scores come from the 5x5 square around it. `--filters` sets the channels in the 3x3 layers (default 16). EvoTorch evolves
+one flat vector of weights (7,550 with the defaults), so the network's shape never changes.
 
 ## MAP-Elites
 
@@ -76,18 +76,19 @@ Add `--record` to save each game as an animated GIF in `recordings/` (or `--reco
 
 ## Fitness
 
-A network plays every opponent on `--maps-per-network` maps (default 2), drawn at random from `--maps` for each network
-without repeats; 0 plays them all. Its fitness averages over maps and is weighted over opponents by
+A network plays every opponent on `--maps-per-network` maps, drawn at random from `--maps` for each network
+without repeats; 0 (the default) plays them all. Its fitness averages over maps and is weighted over opponents by
 `--opponent-weights` (equal by default; `--opponents lightRushAI POHeavyRush coacAI --opponent-weights 0.8 0.1 0.1`
 makes `lightRushAI` count for 80%). Each game scores (the constants are at the top of `evaluate.py`):
 
 ```
-result (win +20, draw +10, loss 0)
-+ 1 per resource harvested + 1 per worker produced + 0.2 per building constructed + 4 per combat unit produced
+result (win +20, or +60 against coacAI; draw +10; loss 0)
++ 1 per resource harvested + 0.1 per worker produced + 0.5 per building constructed + 4 per combat unit produced
 ```
 
-Nothing is capped, so production can outweigh the result: a loss with 15 workers and 15 resources harvested scores
-30.2, more than a win with nothing built (20).
+A win against coacAI, the 2020 µRTS competition winner, is worth 3x a win against any other opponent, so a network that
+beats it is less likely to lose its cell to one that only builds more. Nothing is capped, so production can still outweigh the
+result: a loss with 4 combat units and 5 resources harvested scores 21, more than a win with nothing built (20).
 
 ### Self-play
 
