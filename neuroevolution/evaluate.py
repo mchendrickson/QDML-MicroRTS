@@ -31,12 +31,12 @@ DEFAULT_OPPONENTS = ["lightRushAI", "POHeavyRush", "POWorkerRush", "PORangedRush
 BASE_PLANE = 15  # Observation plane that is 1 where a unit is a base
 
 # Fitness for one game (game_fitness): the result, plus a reward for each thing the network did
-WIN_REWARD, DRAW_REWARD, LOSS_REWARD = 20.0, 10.0, 0.0  # A win against coacAI gets 3x WIN_REWARD (see game_fitness)
+WIN_REWARD, DRAW_REWARD, LOSS_REWARD = 20.0, 10.0, 0.0  # A coacAI win gets COACAI_WIN_MULTIPLIER x WIN_REWARD
 RESOURCE_REWARD = 1  # Per resource harvested (returned to the network's bank)
 WORKER_REWARD = 0.1  # Per worker produced
 BUILDING_REWARD = 0.5  # Per building (base or barracks) constructed
 COMBAT_UNIT_REWARD = 4.0  # Per light, heavy or ranged unit produced
-COACAI_WIN_MULTIPLIER = 3  # How much to add to the score if we beat coacAI
+COACAI_WIN_MULTIPLIER = 3  # A win against coacAI scores this many times WIN_REWARD
 
 
 def make_opponent(name, seed=0):
@@ -69,14 +69,15 @@ def make_metric(name):
 
 
 def game_fitness(trajectory, opponent_name):
-    """Score one game against opponent_name: +20 for a win (+60 against coacAI), +10 for a draw (including hitting
-    max_steps), 0 for a loss, plus +1 per resource harvested, +0.1 per worker produced, +0.5 per building constructed
-    and +4 per combat unit produced.
+    """Score one game against opponent_name: +20 for a win (COACAI_WIN_MULTIPLIER times that, 60, against coacAI),
+    +10 for a draw (including hitting max_steps), 0 for a loss, plus +1 per resource harvested, +0.1 per worker
+    produced, +0.5 per building constructed and +4 per combat unit produced.
 
     Units and buildings count when they appear on the map (count_produced), so the starting base and workers don't.
     """
     result = WIN_REWARD if trajectory.won else DRAW_REWARD if trajectory.winner is None else LOSS_REWARD
-    result += WIN_REWARD * (COACAI_WIN_MULTIPLIER - 1) if trajectory.won and opponent_name == "coacAI" else 0  # A coacAI win is worth more based on the multiplier
+    # result already holds one WIN_REWARD, so a coacAI win adds the other (COACAI_WIN_MULTIPLIER - 1)
+    result += WIN_REWARD * (COACAI_WIN_MULTIPLIER - 1) if trajectory.won and opponent_name == "coacAI" else 0
     buildings = count_produced(trajectory, BASE_PLANE) + count_produced(trajectory, BARRACKS_PLANE)
     return (result
             + RESOURCE_REWARD * resources_generated(trajectory)
