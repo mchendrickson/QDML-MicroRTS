@@ -3,11 +3,12 @@
 Evolves the weights of a fixed network with EvoTorch and plays it against baseline agents:
 
 ```
-(8, 8, 27) → 3x3 conv → 3x3 conv → 1x1 conv → (8, 8, 78) → 78 scores per cell → one legal action per unit
+(h, w, 27) → 3x3 conv → 3x3 conv → 1x1 conv → (h, w, 78) → 78 scores per cell → one legal action per unit
 ```
 
-This is the Gridnet design from Gym-µRTS (Huang et al., 2021): the map stays 8x8 through every layer, so each unit's
-scores come from the 5x5 square around it. `--filters` sets the channels in the 3x3 layers (default 16). EvoTorch evolves
+This is the Gridnet design from Gym-µRTS (Huang et al., 2021): the map keeps its size (8x8 or 16x16) through every
+layer, so each unit's scores come from the 5x5 square around it. The weights don't depend on the map's size, so a
+network trained on 8x8 maps also plays 16x16 ones, and the other way round. `--filters` sets the channels in the 3x3 layers (default 16). EvoTorch evolves
 one flat vector of weights (7,550 with the defaults), so the network's shape never changes.
 
 ## MAP-Elites
@@ -42,6 +43,7 @@ Run from the repository root (on Linux/macOS use `.venv/bin/python`):
 ```
 .venv/Scripts/python -m neuroevolution.train --metrics HeavyVsLight WorkersVsCombatants --generations 20
 .venv/Scripts/python -m neuroevolution.play --network neuroevolution/runs/<run name>/best_network.pt --opponent workerRushAI --games 5
+.venv/Scripts/python -m neuroevolution.train --map-size 16 --generations 20
 ```
 
 Each training run writes to `neuroevolution/runs/<exp-name>__<seed>__<time>/` (or `--runs-dir`):
@@ -58,8 +60,11 @@ Add `--wandb` to also log each generation's fitness to Weights & Biases (project
 `qdml-microrts-neuroevolution`; run `wandb login` once first). The run is named after its folder, its config is every
 setting, and the networks and `history.csv` are uploaded when training ends or stops.
 
-Training draws its maps from the 11 `maps/8x8/basesWorkers8x8*.xml` maps by default, and `--maps`/`--map` must be 8x8 maps: the
-network checks for an 8x8 observation. Opponents are `random` (the Python `RandomAgent`), the name of a bot in `gym_microrts.microrts_ai`, or (training only)
+Training plays the 11 built-in `maps/8x8/basesWorkers8x8*.xml` maps by default. `--map-size 16` switches to the 11
+`maps/16x16/basesWorkers16x16*.xml` maps (the plain map and B–K; there's no 16x16 Obstacle map). `--maps` replaces the
+built-in set, and every map in it must match `--map-size`. `play` takes `--map-size` too, to pick a random built-in map
+of that size, or `--map` for one map of any size. On 16x16 maps the bases are 11 columns apart instead of 3–5, so games
+run longer, and each unit's 5x5 view sees less of the map. Opponents are `random` (the Python `RandomAgent`), the name of a bot in `gym_microrts.microrts_ai`, or (training only)
 `self`. Training's default is `lightRushAI POHeavyRush POWorkerRush PORangedRush coacAI self`, weighted equally. `play` shows the game at 50 steps per second; set `--step-speed`
 to change that (lower is slower, 0 is as fast as possible), or use `--no-render` to hide the game window.
 Add `--record` to save each game as an animated GIF in `recordings/` (or `--record <dir>`), played back at

@@ -15,7 +15,7 @@ import sys
 
 from diversity.recorder import FrameRecorder
 from main import play
-from neuroevolution.evaluate import DEFAULT_MAPS, SELF_PLAY, make_opponent
+from neuroevolution.evaluate import DEFAULT_MAP_SIZE, MAPS, SELF_PLAY, make_opponent
 from neuroevolution.network import RUNS_DIRS, GridObsNetwork, GridObsNetworkAgent, load_network
 
 DEFAULT_OPPONENTS = ["lightRushAI", "POHeavyRush", "POWorkerRush", "PORangedRush", "coacAI"]
@@ -45,7 +45,10 @@ def parse_args():
                         help="One or more of \"random\" (Python RandomAgent) or a microrts_ai bot name "
                              f"(default: {' '.join(DEFAULT_OPPONENTS)})")
     parser.add_argument("--games", type=int, default=1, help="Games against each opponent")
-    parser.add_argument("--map", default=random.choice(DEFAULT_MAPS), help="An 8x8 map")
+    parser.add_argument("--map-size", type=int, choices=sorted(MAPS), default=DEFAULT_MAP_SIZE,
+                        help="Without --map: play a random built-in map of this size, 8 or 16 (default: 8)")
+    parser.add_argument("--map", default=None,
+                        help="The map to play, any size (default: a random built-in map of --map-size)")
     parser.add_argument("--max-steps", type=int, default=2000, help="Step limit per game")
     parser.add_argument("--no-render", dest="render", action="store_false", help="Don't show the game window")
     parser.add_argument("--step-speed", type=float, default=50.0,
@@ -53,7 +56,10 @@ def parse_args():
     parser.add_argument("--record", nargs="?", const="recordings", default=None, metavar="DIR",
                         help="Save each game as a GIF in DIR (default: recordings)")
     parser.add_argument("--record-fps", type=float, default=20.0, help="Steps per second in the saved GIFs")
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.map is None:
+        args.map = random.choice(MAPS[args.map_size])
+    return args
 
 
 def main():

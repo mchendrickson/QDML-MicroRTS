@@ -69,5 +69,5 @@ class NeuroevolutionAgent(Agent):
         self.network = load_network(self.network_path)
 
     def act(self, obs, mask):
-        """See Agent.act for input/output shapes. The network only reads 8x8 maps."""
+        """See Agent.act for input/output shapes. The network reads maps of any size."""
         return outputs_to_actions(self.network(obs), mask)

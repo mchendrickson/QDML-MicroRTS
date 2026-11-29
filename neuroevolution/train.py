@@ -3,6 +3,8 @@ repository root:
 
     .venv/Scripts/python -m neuroevolution.train --metrics HeavyVsLight WorkersVsCombatants --bins 5 --generations 20
 
+Add --map-size 16 to train on the 16x16 maps instead of the 8x8 ones.
+
 MAP-Elites splits the range of each diversity metric into bins, making a grid of cells. Every generation, children are
 bred from the cells' networks with the genetic algorithm's operators (tournament selection, simulated binary crossover,
 Gaussian mutation), --children of them, the children play, and each child is offered to the cell its metric scores fall in:
@@ -20,14 +22,15 @@ import os
 import random
 import sys
 import time
+import xml.etree.ElementTree as ET
 
 import numpy as np
 import torch
 from evotorch.algorithms import MAPElites
 from evotorch.operators import GaussianMutation, SimulatedBinaryCrossOver
 
-from neuroevolution.evaluate import (DEFAULT_MAPS, DEFAULT_OPPONENTS, SELF_PLAY, GameProblem, all_metric_names,
-                                     make_metric, make_opponent)
+from neuroevolution.evaluate import (DEFAULT_MAP_SIZE, DEFAULT_OPPONENTS, MAPS, SELF_PLAY, GameProblem,
+                                     all_metric_names, make_metric, make_opponent, map_size)
 from neuroevolution.network import DEFAULT_FILTERS, PACKAGE_DIR, GridObsNetwork, network_from_params, save_network
 
 
@@ -61,7 +64,11 @@ def parse_args():
     parser.add_argument("--opponent-weights", type=float, nargs="+", default=None,
                         help="How much each opponent's games count toward fitness, one per opponent, e.g. 0.8 0.1 0.1 "
                              "(default: equal)")
-    parser.add_argument("--maps", nargs="+", default=DEFAULT_MAPS, help="8x8 maps networks play on")
+    parser.add_argument("--map-size", type=int, choices=sorted(MAPS), default=DEFAULT_MAP_SIZE,
+                        help="Train on 8x8 or 16x16 maps: picks the built-in map set (default: 8). --maps must match it")
+    parser.add_argument("--maps", nargs="+", default=None,
+                        help="Maps networks play on, all --map-size x --map-size "
+                             "(default: the 11 built-in basesWorkers maps of that size)")
     parser.add_argument("--maps-per-network", type=int, default=0,
                         help="How many of --maps each network plays, picked at random per network (0, or more than there "
                              "are maps: all of them)")
@@ -269,6 +276,17 @@ def validate_args(args):
         sys.exit("--crossover-eta must be positive.")
     if args.bins < 1:
         sys.exit("--bins must be at least 1.")
+    if args.maps is None:
+        args.maps = list(MAPS[args.map_size])
+    for path in args.maps:
+        try:
+            width, height = map_size(path)
+        except (OSError, ET.ParseError):
+            sys.exit(f"Can't read map {path!r} (paths are relative to gym_microrts' microrts folder, e.g. "
+                     f"{MAPS[args.map_size][0]}).")
+        if (width, height) != (args.map_size, args.map_size):
+            sys.exit(f"{path} is {width}x{height}, but --map-size is {args.map_size}: every map must be "
+                     f"{args.map_size}x{args.map_size}.")
     if args.maps_per_network < 0:
         sys.exit("--maps-per-network must be at least 0 (0 = all maps).")
     if args.maps_per_network == 0 or args.maps_per_network > len(args.maps):

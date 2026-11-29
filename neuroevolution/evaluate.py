@@ -1,7 +1,10 @@
 """Plays networks against opponents, scores their games, and runs those games in parallel during training."""
 import multiprocessing as mp
+import os
+import xml.etree.ElementTree as ET
 from functools import partial
 
+import gym_microrts
 import numpy as np
 import torch
 from evotorch import Problem
@@ -14,17 +17,41 @@ from diversity.diversity_metrics import (BARRACKS_PLANE, WORKER_PLANE, count_pro
 from main import play
 from neuroevolution.network import GridObsNetwork, GridObsNetworkAgent, network_from_params
 
-DEFAULT_MAPS = ["maps/8x8/basesWorkers8x8.xml",
-                "maps/8x8/basesWorkers8x8B.xml",
-                "maps/8x8/basesWorkers8x8C.xml",
-                "maps/8x8/basesWorkers8x8D.xml",
-                "maps/8x8/basesWorkers8x8E.xml",
-                "maps/8x8/basesWorkers8x8F.xml",
-                "maps/8x8/basesWorkers8x8G.xml",
-                "maps/8x8/basesWorkers8x8H.xml",
-                "maps/8x8/basesWorkers8x8I.xml",
-                "maps/8x8/basesWorkers8x8J.xml",
-                "maps/8x8/basesWorkers8x8Obstacle.xml"]
+# The built-in map sets, by map size (--map-size). Each has 11 maps of one base and one worker per player, the bases
+# placed differently on each. There's no 16x16 version of the Obstacle map, so the 16x16 set has the K map instead.
+MAPS = {
+    8: ["maps/8x8/basesWorkers8x8.xml",
+        "maps/8x8/basesWorkers8x8B.xml",
+        "maps/8x8/basesWorkers8x8C.xml",
+        "maps/8x8/basesWorkers8x8D.xml",
+        "maps/8x8/basesWorkers8x8E.xml",
+        "maps/8x8/basesWorkers8x8F.xml",
+        "maps/8x8/basesWorkers8x8G.xml",
+        "maps/8x8/basesWorkers8x8H.xml",
+        "maps/8x8/basesWorkers8x8I.xml",
+        "maps/8x8/basesWorkers8x8J.xml",
+        "maps/8x8/basesWorkers8x8Obstacle.xml"],
+    16: ["maps/16x16/basesWorkers16x16.xml",
+         "maps/16x16/basesWorkers16x16B.xml",
+         "maps/16x16/basesWorkers16x16C.xml",
+         "maps/16x16/basesWorkers16x16D.xml",
+         "maps/16x16/basesWorkers16x16E.xml",
+         "maps/16x16/basesWorkers16x16F.xml",
+         "maps/16x16/basesWorkers16x16G.xml",
+         "maps/16x16/basesWorkers16x16H.xml",
+         "maps/16x16/basesWorkers16x16I.xml",
+         "maps/16x16/basesWorkers16x16J.xml",
+         "maps/16x16/basesWorkers16x16K.xml"],
+}
+DEFAULT_MAP_SIZE = 8
+DEFAULT_MAPS = MAPS[DEFAULT_MAP_SIZE]
+MICRORTS_DIR = os.path.join(os.path.dirname(gym_microrts.__file__), "microrts")  # Map paths are relative to this
+
+
+def map_size(map_path):
+    """(width, height) of a map, read from its file; map_path is relative to MICRORTS_DIR, as the env takes it."""
+    root = ET.parse(os.path.join(MICRORTS_DIR, map_path)).getroot()
+    return int(root.get("width")), int(root.get("height"))
 
 SELF_PLAY = "self"  # Opponent name meaning "a network from the self-play pool" (the current elites)
 DEFAULT_OPPONENTS = ["lightRushAI", "POHeavyRush", "POWorkerRush", "PORangedRush", "coacAI", SELF_PLAY]

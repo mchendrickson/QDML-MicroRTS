@@ -1,6 +1,8 @@
 """The network and agent: a Gridnet-style convolution network that scores the 78 action options of every map cell.
 
-The map keeps its 8x8 size through every layer, so each unit's scores come from its own neighbourhood. EvoTorch evolves a flat vector of numbers, so the network's shape is fixed and evolution only changes its weights.
+The map keeps its size through every layer, so each unit's scores come from its own neighbourhood. The weights don't
+depend on the map's size, so the same network plays 8x8 and 16x16 maps. EvoTorch evolves a flat vector of numbers, so
+the network's shape is fixed and evolution only changes its weights.
 """
 import glob  # Finding training runs
 import os
@@ -12,7 +14,7 @@ from torch.nn.utils import parameters_to_vector, vector_to_parameters  # Network
 
 from agents.base import ACTION_SPLITS, Agent  # Where each action component starts in the 78 options, and the base class
 
-OBS_SHAPE = (8, 8, 27)  # Height, width and planes of one observation (layout described in agents.Agent.act)
+OBS_PLANES = 27  # Planes per cell of one observation (layout described in agents.Agent.act); any map size works
 NUM_ACTION_OUTPUTS = 78  # One network output per option in a cell's action mask (layout described in agents.base)
 DEFAULT_FILTERS = 16  # Channels in each 3x3 convolution layer
 
@@ -32,31 +34,33 @@ def latest_run_dir():
 
 
 class GridObsNetwork(nn.Module):
-    """Maps one observation to 78 scores per cell: (8, 8, 27) -> two 3x3 convolutions -> 1x1 convolution -> (64, 78).
+    """Maps one observation to 78 scores per cell: (h, w, 27) -> two 3x3 convolutions -> 1x1 convolution -> (h*w, 78).
 
-    Padding keeps the map 8x8 throughout, so row y*8 + x of the output holds the scores of cell (y, x), worked out from
-    the 5x5 square around it. The 1x1 convolution is the same small linear layer applied at every cell.
+    Padding keeps the map h x w throughout, so row y*w + x of the output holds the scores of cell (y, x), worked out from
+    the 5x5 square around it. The 1x1 convolution is the same small linear layer applied at every cell. Every layer
+    slides the same weights over the whole map, so the map can be any size (8x8 and 16x16 are used here).
     get_params() and set_params() turn all the weights into one flat vector and back, which is what EvoTorch evolves.
     """
 
     def __init__(self, filters=DEFAULT_FILTERS, num_outputs=NUM_ACTION_OUTPUTS):
         super().__init__()
         self.layers = nn.Sequential(
-            nn.Conv2d(OBS_SHAPE[2], filters, kernel_size=3, padding=1), nn.Tanh(),  # (1, filters, 8, 8)
-            nn.Conv2d(filters, filters, kernel_size=3, padding=1), nn.Tanh(),  # (1, filters, 8, 8)
-            nn.Conv2d(filters, num_outputs, kernel_size=1),  # (1, 78, 8, 8)
+            nn.Conv2d(OBS_PLANES, filters, kernel_size=3, padding=1), nn.Tanh(),  # (1, filters, h, w)
+            nn.Conv2d(filters, filters, kernel_size=3, padding=1), nn.Tanh(),  # (1, filters, h, w)
+            nn.Conv2d(filters, num_outputs, kernel_size=1),  # (1, 78, h, w)
         )
         self.config = {"filters": filters, "num_outputs": num_outputs}  # Enough to rebuild it
         self.requires_grad_(False)  # Weights are only ever set by evolution, never by gradients
 
     def forward(self, obs):
-        """Input: array of shape (8, 8, 27). Output: float array of shape (64, 78)."""
+        """Input: array of shape (h, w, 27), e.g. (8, 8, 27). Output: float array of shape (h*w, 78), e.g. (64, 78)."""
         obs = np.asarray(obs, dtype=np.float32)
-        if obs.shape != OBS_SHAPE:
-            raise ValueError(f"The network expects observations of shape {OBS_SHAPE} (an 8x8 map), got {obs.shape}.")
-        x = torch.as_tensor(obs).permute(2, 0, 1).unsqueeze(0)  # (8, 8, 27) -> (27, 8, 8) -> (1, 27, 8, 8)
-        out = self.layers(x)[0]  # (78, 8, 8)
-        # Move the scores last before reshaping, so each row is one cell's 78 scores: (8, 8, 78) -> (64, 78)
+        if obs.ndim != 3 or obs.shape[2] != OBS_PLANES:
+            raise ValueError(f"The network expects observations of shape (height, width, {OBS_PLANES}), "
+                             f"got {obs.shape}.")
+        x = torch.as_tensor(obs).permute(2, 0, 1).unsqueeze(0)  # (h, w, 27) -> (27, h, w) -> (1, 27, h, w)
+        out = self.layers(x)[0]  # (78, h, w)
+        # Move the scores last before reshaping, so each row is one cell's 78 scores: (h, w, 78) -> (h*w, 78)
         return out.permute(1, 2, 0).reshape(-1, out.shape[0]).numpy()
 
     def num_params(self):
