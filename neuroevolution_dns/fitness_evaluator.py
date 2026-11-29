@@ -146,6 +146,8 @@ class MeanForceRatio(FitnessEvaluator):
     
     Formula: mean_force_ratio = (game_total_agent_force / game_total_agent_force + game_total_opponent_force)
     
+    Proposed alternative formula: mean_force_ratio = (sum of force ratios at each step) / (number of steps)
+    
     Attributes:
         game (Game): The game instance.
         agent (Agent): The agent being evaluated.
