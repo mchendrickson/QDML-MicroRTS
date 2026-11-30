@@ -7,9 +7,9 @@ from gym_microrts.envs.vec_env import MicroRTSBotVecEnv, MicroRTSGridModeVecEnv
 
 from agents import Agent, JavaBotAgent
 from recorder.recorder import GameRecorder
-from diversity import Metric, HeavyVsLight
-from diversity.example_metrics import EarlyEconomyVsLateEconomy, RangedVsMelee, WorkersVsCombatants
-from diversity.win_loss import WinLoss
+from diversity import Metric
+from diversity.diversity_metrics import EarlyEconomyVsLateEconomy, RangedVsMelee, WorkersVsCombatants, HeavyVsLight, NumberOfBarracks
+# from diversity.win_loss import WinLoss
 
 
 @dataclass(frozen=True)
@@ -37,6 +37,7 @@ class GameConfig:
         RangedVsMelee(),
         WorkersVsCombatants(),
         EarlyEconomyVsLateEconomy(),
+        NumberOfBarracks(),
         # WinLoss(),
     ])
     
