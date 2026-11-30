@@ -7,7 +7,7 @@ from agents.base import Agent
 from game import Game
 from recorder.trajectory import Trajectory
 
-
+# TODO: Normalize w_score and w_outcome so that they sum to 1.0
 
 @dataclass(frozen=True)
 class Outcome:
@@ -87,6 +87,44 @@ class FitnessEvaluator(ABC):
     def eval_score(self, trajectories: list[Trajectory]) -> float:
         """Evaluate the score based on the game state and trajectories."""
         raise NotImplementedError("Subclasses must implement the eval_score method.")
+    
+
+
+class WinOrMaximalDominance(FitnessEvaluator):
+    """
+    Award maximum fitness for a win. Otherwise, evaluate performance using
+    maximal dominance.
+
+    Wins receive 1.0 regardless of dominance. Losses (and optionally draws)
+    receive a score in [-1, 1] based on the dominance ratio.
+    """
+
+    def __init__(
+        self,
+        ratio_evaluator: FitnessEvaluator,
+        game: Game,
+        agent_player_num: int,
+        outcome: Outcome = Outcome,
+        draw_is_win: bool = False,
+    ):
+        super().__init__(game, agent_player_num, outcome)
+        self.ratio_evaluator = ratio_evaluator
+        self.draw_is_win = draw_is_win
+        
+    def eval_score(self, trajectories: list[Trajectory]) -> float:
+        return 2.0 * self.ratio_evaluator.eval_score(trajectories) - 1.0
+
+    def __call__(self, w_score, w_outcome, trajectories):
+        result = self.get_outcome(trajectories)
+
+        if result == self.outcome.WIN:
+            return self.outcome.WIN
+
+        if result == self.outcome.DRAW and self.draw_is_win:
+            return self.outcome.WIN
+
+        return w_score * self.eval_score(trajectories) + w_outcome * self.get_outcome(trajectories)
+
     
     
 class MaximalDominanceRatio(FitnessEvaluator):

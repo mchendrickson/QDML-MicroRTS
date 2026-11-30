@@ -66,11 +66,12 @@ from neuroevolution_dns.convlstm_problem import ConvLSTMProblem
 from neuroevolution_dns.neuroevolution import DominatedNoveltySearch
 
 
-DEFAULT_OPPONENTS = (
+DEFAULT_OPPONENTS = ( #lightRushAI POHeavyRush PORangedRush POWorkerRush coacAI 
     "lightRushAI",
     "POHeavyRush",
-    "POWorkerRush",
     "PORangedRush",
+    "POWorkerRush",
+    "coacAI",
 )
 
 

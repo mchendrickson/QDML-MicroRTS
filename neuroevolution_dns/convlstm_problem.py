@@ -7,7 +7,12 @@ from gym_microrts import microrts_ai
 from diversity.evaluator import DiversityEvaluator
 from neuroevolution_dns.convlstm_policy import ConvLSTMPolicy
 from neuroevolution_dns.convlstm_agent import ConvLSTMAgent
-from neuroevolution_dns.fitness_evaluator import FitnessEvaluator, MaximalDominanceRatio, MeanForceRatio
+from neuroevolution_dns.fitness_evaluator import (
+    FitnessEvaluator,
+    WinOrMaximalDominance,
+    MeanForceRatio,
+    MaximalDominanceRatio,
+)
 
 
 class ConvLSTMProblem(NEProblem):
@@ -28,11 +33,16 @@ class ConvLSTMProblem(NEProblem):
         # Aim for dominance and victory by default, but allow for custom fitness evaluation.
         self.fitness_evaluator = fitness_evaluator
         if fitness_evaluator is None:
-            self.fitness_evaluator = MaximalDominanceRatio(
-                MeanForceRatio(self.game, agent_player_num=0),  # Assuming the agent is player 0
+            # self.fitness_evaluator = MaximalDominanceRatio(
+            #     MeanForceRatio(self.game, agent_player_num=0),  # Assuming the agent is player 0
+            #     self.game,
+            #     agent_player_num=0
+            # )   
+            self.fitness_evaluator = WinOrMaximalDominance(
+                MeanForceRatio(self.game, agent_player_num=0),
                 self.game,
-                agent_player_num=0
-            )            
+                agent_player_num=0,
+            )         
         
         self.opponents = tuple(opponents) if opponents is not None else (opponent,)
         if not self.opponents:
