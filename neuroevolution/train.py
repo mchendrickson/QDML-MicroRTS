@@ -3,7 +3,9 @@ repository root:
 
     .venv/Scripts/python -m neuroevolution.train --metrics HeavyVsLight WorkersVsCombatants --bins 5 --generations 20
 
-Add --map-size 16 to train on the 16x16 maps instead of the 8x8 ones.
+Add --map-size 16 to train on the 16x16 maps instead of the 8x8 ones. To continue a stopped run, or run one for longer:
+
+    .venv/Scripts/python -m neuroevolution.train --resume neuroevolution/runs/<run name> --generations 300
 
 MAP-Elites splits the range of each diversity metric into bins, making a grid of cells. Every generation, children are
 bred from the cells' networks with the genetic algorithm's operators (tournament selection, simulated binary crossover,
@@ -31,7 +33,10 @@ from evotorch.operators import GaussianMutation, SimulatedBinaryCrossOver
 
 from neuroevolution.evaluate import (DEFAULT_MAP_SIZE, DEFAULT_OPPONENTS, MAPS, SELF_PLAY, GameProblem,
                                      all_metric_names, make_metric, make_opponent, map_size)
-from neuroevolution.network import DEFAULT_FILTERS, PACKAGE_DIR, GridObsNetwork, network_from_params, save_network
+from neuroevolution.network import (DEFAULT_FILTERS, PACKAGE_DIR, GridObsNetwork, load_network, network_from_params,
+                                    save_network)
+
+DEFAULT_GENERATIONS = 50
 
 
 def parse_args():
@@ -40,7 +45,12 @@ def parse_args():
     parser.add_argument("--seed", type=int, default=1, help="Seeds evolution. Games against a random bot still vary")
     parser.add_argument("--runs-dir", default=os.path.join(PACKAGE_DIR, "runs"),
                         help="Where run folders are written (default: neuroevolution/runs, wherever training is started)")
-    parser.add_argument("--generations", type=int, default=50)
+    parser.add_argument("--generations", type=int, default=None,
+                        help=f"The last generation to run (default: {DEFAULT_GENERATIONS}; with --resume, the resumed "
+                             "run's own, so a stopped run finishes)")
+    parser.add_argument("--resume", default=None, metavar="RUN_DIR",
+                        help="Continue a run folder from its last finished generation, with its own settings "
+                             "(args.json). Only --generations and --num-workers come from this command")
     parser.add_argument("--children", type=int, default=24,
                         help="Children bred and scored per generation; must be even. A multiple of --num-workers keeps "
                              "every worker busy (generation 1 also scores one starting network per cell)")
@@ -163,10 +173,11 @@ def filled_elites(searcher):
 class TrainingLog:
     """After each generation: print its fitness, add it to history.csv, save any new best network, and save the grid to
     elites/ and archive.csv. Fitness is the elites' (filled cells only); history.csv also gets how many cells are filled
-    and the QD score, the sum of the elites' fitness.
+    and the QD score, the sum of the elites' fitness. With resume=True, the run folder's files already exist, and
+    history.csv is added to rather than started over.
     """
 
-    def __init__(self, run_dir, network_config, metric_names, num_bins, problem, wandb_run=None):
+    def __init__(self, run_dir, network_config, metric_names, num_bins, problem, wandb_run=None, resume=False):
         self.network_config = network_config
         self.problem = problem  # Holds each elite's record against the scripted bots
         self.metric_names, self.num_bins = metric_names, num_bins
@@ -176,9 +187,11 @@ class TrainingLog:
         self.elites_dir = os.path.join(run_dir, "elites")
         self.archive_path = os.path.join(run_dir, "archive.csv")
         self.best_fitness = float("-inf")
-        os.makedirs(self.elites_dir)
-        with open(self.history_path, "w", newline="") as f:
-            csv.writer(f).writerow(["generation", "best_fitness", "avg_fitness", "seconds", "cells_filled", "qd_score"])
+        os.makedirs(self.elites_dir, exist_ok=resume)
+        if not resume:
+            with open(self.history_path, "w", newline="") as f:
+                csv.writer(f).writerow(["generation", "best_fitness", "avg_fitness", "seconds", "cells_filled",
+                                        "qd_score"])
 
     @property
     def saved_paths(self):
@@ -254,6 +267,65 @@ def self_play_pool(searcher, minimum, starting_networks, rng):
     return pool
 
 
+def load_archive(searcher, problem, run_dir, metric_names, opponents):
+    """Put a run's saved elites (elites/ and archive.csv) back into a new searcher, so its next step breeds from them
+    as the run's would have. Returns how many cells were filled.
+
+    Each elite keeps the fitness and metric scores it was saved with, as with re_evaluate=False, and its record against
+    the scripted bots goes back into problem so archive.csv keeps it. Empty cells get a copy of one elite, as EvoTorch's
+    own empty cells do: its metric scores are outside their bounds, so they stay empty. This sets two of EvoTorch's
+    private attributes (_filled and _first_iter), so check them if EvoTorch is upgraded.
+    """
+    with open(os.path.join(run_dir, "archive.csv"), newline="") as f:
+        rows = list(csv.DictReader(f))
+    if not rows:
+        sys.exit(f"{run_dir}/archive.csv has no elites to resume from.")
+    scripted = [name for name in opponents if name != SELF_PLAY]
+    values = searcher.population.values.detach().clone()
+    evals = torch.zeros(len(values), 1 + len(metric_names), dtype=values.dtype)
+    filled = torch.zeros(len(values), dtype=torch.bool)
+    for row in rows:
+        cell = int(row["cell"])
+        params = load_network(os.path.join(run_dir, row["network"])).get_params()
+        values[cell] = torch.as_tensor(params, dtype=values.dtype)
+        evals[cell] = torch.tensor([float(row["fitness"])] + [float(row[m]) for m in metric_names])
+        filled[cell] = True
+        if row["beat_scripted_bot"]:  # Blank if the record wasn't known when it was saved
+            won = {name: int(record.split("/")[0]) for name, record in
+                   (part.rsplit(" ", 1) for part in row["bots_beaten"].split("; ") if part)}
+            problem.bot_wins[params.tobytes()] = {name: won.get(name, 0) for name in scripted}
+    first = filled.nonzero()[0, 0]
+    values[~filled], evals[~filled] = values[first].clone(), evals[first].clone()
+    searcher.population.access_values(keep_evals=True)[:] = values
+    searcher.population.access_evals()[:] = evals
+    searcher._filled[:] = filled
+    searcher._first_iter = False  # Otherwise EvoTorch's first step would score every cell again
+    return int(filled.sum())
+
+
+def last_generation(run_dir):
+    """The last generation in a run folder's history.csv (0 if it has none)."""
+    with open(os.path.join(run_dir, "history.csv"), newline="") as f:
+        return max((int(row["generation"]) for row in csv.DictReader(f)), default=0)
+
+
+def resume_args(args):
+    """With --resume: the run folder's saved settings (args.json), with this command's --resume and --num-workers,
+    and --generations if it was given. Settings newer than the run take this command's values (their defaults)."""
+    path = os.path.join(args.resume, "args.json")
+    try:
+        with open(path) as f:
+            saved = json.load(f)
+    except OSError:
+        sys.exit(f"Can't resume {args.resume}: it has no args.json, so it isn't a training run folder.")
+    for name in ["history.csv", "archive.csv"]:
+        if not os.path.exists(os.path.join(args.resume, name)):
+            sys.exit(f"Can't resume {args.resume}: it has no {name} (it stopped before finishing a generation).")
+    generations = args.generations if args.generations is not None else saved.get("generations")
+    return argparse.Namespace(**{**vars(args), **saved, "resume": args.resume, "num_workers": args.num_workers,
+                                 "generations": generations})
+
+
 def validate_args(args):
     """Check the settings before anything starts, exiting with a message on a bad one. With no --metrics, fills in
     every metric."""
@@ -294,13 +366,16 @@ def validate_args(args):
 
 
 def make_run_dir(args):
-    """Create the run folder, save every setting to its args.json, and return (run name, run folder)."""
-    run_name = f"{args.exp_name}__{args.seed}__{int(time.time())}"
-    run_dir = os.path.join(args.runs_dir, run_name)
-    os.makedirs(run_dir)
+    """Create the run folder (or with --resume, use the resumed one), save every setting to its args.json, and return
+    (run name, run folder)."""
+    if args.resume:
+        run_dir = os.path.abspath(args.resume)
+    else:
+        run_dir = os.path.join(args.runs_dir, f"{args.exp_name}__{args.seed}__{int(time.time())}")
+        os.makedirs(run_dir)
     with open(os.path.join(run_dir, "args.json"), "w") as f:
         json.dump(vars(args), f, indent=2)
-    return run_name, run_dir
+    return os.path.basename(run_dir), run_dir
 
 
 def seed_everything(seed):
@@ -329,17 +404,18 @@ def finish_wandb(wandb_run, log, run_dir):
     wandb_run.finish()
 
 
-def evolve(args, searcher, problem, log):
-    """Run every generation, logging each one and, with self-play, handing its elites to the next as opponents.
+def evolve(args, searcher, problem, log, seed, first_generation=1):
+    """Run generations first_generation to args.generations, logging each one and, with self-play, handing its elites
+    to the next as opponents.
 
     The self-play pool's filler comes from the starting networks, saved before generation 1 replaces the ones that
-    don't win a cell.
+    don't win a cell. A resumed run has no starting networks left, so its filler is copies of its elites.
     """
     starting_networks = searcher.population.values.detach().cpu().numpy().copy()
-    rng = np.random.default_rng(args.seed)  # Picks the filler; separate from GameProblem's, so maps are unchanged
+    rng = np.random.default_rng(seed)  # Picks the filler; separate from GameProblem's, so maps are unchanged
     if problem.self_play:  # Generation 1 plays a random sample of the starting networks
         problem.set_self_play_pool(self_play_pool(searcher, args.self_play_min, starting_networks, rng))
-    for generation in range(1, args.generations + 1):
+    for generation in range(first_generation, args.generations + 1):
         start = time.monotonic()
         searcher.step()
         log.record(generation, searcher, time.monotonic() - start)
@@ -349,22 +425,35 @@ def evolve(args, searcher, problem, log):
 
 def main():
     args = parse_args()
+    done = 0  # Generations already run
+    if args.resume:
+        args = resume_args(args)
+        done = last_generation(args.resume)
+    if args.generations is None:
+        args.generations = DEFAULT_GENERATIONS
+    if args.generations <= done:
+        sys.exit(f"{args.resume} has already run {done} generations; give --generations above {done} to continue it.")
     validate_args(args)
     run_name, run_dir = make_run_dir(args)
-    seed_everything(args.seed)
+    seed = args.seed + done  # A resumed run doesn't repeat the random draws its first generations made
+    seed_everything(seed)
 
     network = GridObsNetwork(filters=args.filters)  # PyTorch's own initial weights are the start point
     wandb_run = start_wandb(args, run_name, run_dir, network)
     problem = GameProblem(network.config, args.opponents, args.maps, args.max_steps, args.num_workers,
-                          init_center=network.get_params(), init_stdev=args.stdev_init, seed=args.seed,
+                          init_center=network.get_params(), init_stdev=args.stdev_init, seed=seed,
                           opponent_weights=args.opponent_weights, metric_names=args.metrics,
                           maps_per_network=args.maps_per_network)
-    log = TrainingLog(run_dir, network.config, args.metrics, args.bins, problem, wandb_run)
+    log = TrainingLog(run_dir, network.config, args.metrics, args.bins, problem, wandb_run, resume=bool(args.resume))
     print(f"{network.num_params()} weights, map-elites, {args.bins ** len(args.metrics)} cells over "
           f"{', '.join(args.metrics)}", flush=True)
     try:
-        evolve(args, make_searcher(problem, args.bins, args.stdev_init, args.children,
-                                            args.tournament_size, args.crossover_eta), problem, log)
+        searcher = make_searcher(problem, args.bins, args.stdev_init, args.children, args.tournament_size,
+                                 args.crossover_eta)
+        if args.resume:
+            cells = load_archive(searcher, problem, run_dir, args.metrics, args.opponents)
+            print(f"Resuming {run_name} after generation {done}: {cells} cells filled", flush=True)
+        evolve(args, searcher, problem, log, seed, first_generation=done + 1)
     finally:
         problem.close()
         finish_wandb(wandb_run, log, run_dir)

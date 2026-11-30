@@ -56,6 +56,15 @@ Each training run writes to `neuroevolution/runs/<exp-name>__<seed>__<time>/` (o
   bot (`beat_scripted_bot`), and which ones, as games won out of games played (`bots_beaten`, e.g.
   `lightRushAI 1/2`).
 
+`--resume <run folder>` continues a run from its last finished generation, in the same folder: a stopped run finishes
+its `--generations`, and `--generations 300` runs one longer. The elites come back from `elites/` and `archive.csv`
+with the scores they were saved with, so nothing is replayed, and `history.csv` carries on from the next generation.
+Every other setting comes from the run's `args.json`; only `--generations` and `--num-workers` come from the command.
+
+```
+.venv/Scripts/python -m neuroevolution.train --resume neuroevolution/runs/<run name> --generations 300
+```
+
 Add `--wandb` to also log each generation's fitness to Weights & Biases (project `--wandb-project`, default
 `qdml-microrts-neuroevolution`; run `wandb login` once first). The run is named after its folder, its config is every
 setting, and the networks and `history.csv` are uploaded when training ends or stops.
