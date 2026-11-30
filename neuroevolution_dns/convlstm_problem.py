@@ -16,10 +16,12 @@ class ConvLSTMProblem(NEProblem):
         game: Game,
         opponent=microrts_ai.lightRushAI,   # TODO: Deprecated instantly, remove.
         opponents=None,
-        device=None,
+        # device=None,
+        device="cpu",
         diversity_evaluator: DiversityEvaluator = None,
         fitness_evaluator: FitnessEvaluator = None,
         num_actors=0,
+        num_gpus_per_actor=None,
     ):
         self.game = game
         
@@ -35,9 +37,10 @@ class ConvLSTMProblem(NEProblem):
         self.opponents = tuple(opponents) if opponents is not None else (opponent,)
         if not self.opponents:
             raise ValueError("at least one opponent is required")
-        self.policy_device = torch.device(
-            device or ("cuda" if torch.cuda.is_available() else "cpu")
-        )
+        # self.policy_device = torch.device(
+        #     device or ("cuda" if torch.cuda.is_available() else "cpu")
+        # )
+        self.use_gpu_for_actors = num_gpus_per_actor is not None and num_gpus_per_actor > 0
         self.diversity_evaluator = diversity_evaluator
         if self.diversity_evaluator is None:
             self.diversity_evaluator = DiversityEvaluator(self.game.config.metrics, num_games=1)
@@ -53,9 +56,20 @@ class ConvLSTMProblem(NEProblem):
             initial_bounds=(-0.1, 0.1),
             eval_data_length=max(0, len(self.diversity_evaluator.metrics)),
             num_actors=num_actors,
-            device=self.policy_device,
+            num_gpus_per_actor=num_gpus_per_actor,
+            # device=self.policy_device,
+            device=device,
         )
 
+    def _get_evaluation_device(self):
+        if self.is_main:
+            return self.device
+
+        if self.use_gpu_for_actors:
+            return self.aux_device
+
+        return torch.device("cpu")
+    
     @staticmethod
     def aggregate_scores(scores):
         """Average metric scores across opponents while preserving metric order."""
@@ -66,7 +80,13 @@ class ConvLSTMProblem(NEProblem):
 
     def evaluate_network(self, network):
         scores = []
-        self.game.p0 = ConvLSTMAgent(policy=network, device=self.policy_device)
+        
+        evaluation_device = self._get_evaluation_device()
+        
+        self.game.p0 = ConvLSTMAgent(policy=network,
+                                    #  device=self.policy_device
+                                        device=evaluation_device
+                                     )
         for opponent in self.opponents:
             self.game.p1 = opponent
             # Record the game and calculate fitness.

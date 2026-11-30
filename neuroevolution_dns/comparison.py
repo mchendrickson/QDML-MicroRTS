@@ -50,7 +50,10 @@ def compare_candidates(
 
         for opponent_name, opponent in zip(opponent_names, opponents):
             policy = problem.parameterize_net(parameters)
-            agent = ConvLSTMAgent(policy=policy, device=problem.policy_device)
+            agent = ConvLSTMAgent(policy=policy,
+                                #   device=problem.policy_device
+                                device=problem._get_evaluation_device()
+                                  )
             frames = []
             recorder = GameRecorder()
             game = Game(

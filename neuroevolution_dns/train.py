@@ -49,6 +49,7 @@ import cProfile
 import json
 import pstats
 import time
+import ray
 
 from gym_microrts import microrts_ai
 import torch
@@ -199,6 +200,12 @@ def main():
     parser.add_argument("--num-actors", type=int, default=0,
                         help="Parallel EvoTorch evaluation actors; 0 evaluates in this process.")
     parser.add_argument(
+        "--num-gpus-per-actor",
+        type=float,
+        default=None,
+        help="Fractional GPU allocation per EvoTorch actor.",
+    )
+    parser.add_argument(
         "--crossover",
         action="store_true",
         help="Create children with simulated binary crossover before mutation.",
@@ -211,6 +218,11 @@ def main():
                         help="Directory for optional candidate/opponent GIF recordings.")
     parser.add_argument("--comparison-step-speed", type=float, default=30.0,
                         help="Playback rate used for comparison GIFs.")
+    parser.add_argument(
+        "--skip-comparison",
+        action="store_true",
+        help="Skip post-training candidate comparisons.",
+    )
     parser.add_argument(
         "--map",
         default="maps/8x8/basesWorkers8x8Obstacle.xml",
@@ -226,6 +238,11 @@ def main():
         parser.error("--num-actors must be non-negative")
     if args.comparison_count < 1 or args.comparison_count > args.popsize:
         parser.error("--comparison-count must be between 1 and --popsize")
+    if args.num_gpus_per_actor is not None:
+        if args.num_actors < 1:
+            parser.error("--num-gpus-per-actor requires --num-actors > 0")
+        if args.num_gpus_per_actor <= 0:
+            parser.error("--num-gpus-per-actor must be positive")
     if args.k < 1:
         args.k = args.popsize // 4  # Default k to 25% of the population size, rounded down.
     if args.k < 1:
@@ -240,13 +257,16 @@ def main():
         map_path=args.map_path,
         config=game_config,
     )
+    
+    if args.num_gpus_per_actor is not None:
+        if not ray.is_initialized():
+            ray.init(num_gpus=1)
 
     problem = ConvLSTMProblem(
-        # map_path=args.map_path,
-        # max_steps=args.max_steps,
         opponents=opponents,
         device=resolve_device(args.device),
         num_actors=args.num_actors,
+        num_gpus_per_actor=args.num_gpus_per_actor,
         game=game,
     )
     searcher = make_searcher(
@@ -296,13 +316,18 @@ def main():
     def run_training():
         started = time.perf_counter()
         for generation in range(first_generation, first_generation + args.generations):
+            generation_started = time.perf_counter()
+
             searcher.step()
+
+            generation_elapsed = time.perf_counter() - generation_started
             elapsed = time.perf_counter() - started
             population_fitness = searcher.population.evals[:, 0]
             diversity = population_diversity(searcher)
             record = {
                 "generation": generation,
                 "elapsed_seconds": elapsed,
+                "generation_seconds": generation_elapsed,
                 "population_best": float(population_fitness.max().item()),
                 "population_mean": float(population_fitness.mean().item()),
                 "population_worst": float(population_fitness.min().item()),
@@ -323,6 +348,7 @@ def main():
                 write_log(args.log_file, record)
                 print(
                     f"generation={generation} elapsed_seconds={elapsed:.2f} "
+                    f"generation_seconds={generation_elapsed:.2f} "
                     f"population_best={record['population_best']:.3f} "
                     f"population_mean={record['population_mean']:.3f} "
                     f"population_worst={record['population_worst']:.3f} "
@@ -348,35 +374,36 @@ def main():
     )
     print(f"saved_subset={args.subset_checkpoint} size={args.subset_size}")
 
-    evaluations = searcher.population.evals.as_subclass(torch.Tensor)
-    comparison_novelty = searcher._compute_dominated_novelty(
-        evaluations[:, 0],
-        evaluations[:, 1:],
-    )
-    candidate_indices = searcher._select_survivors(
-        comparison_novelty,
-        count=args.comparison_count,
-    ).tolist()
-    comparison = compare_candidates(
-        problem,
-        searcher.population,
-        candidate_indices,
-        opponent_names,
-        opponents,
-        videos_dir=args.comparison_videos,
-        step_speed=args.comparison_step_speed,
-    )
-    if args.comparison_file:
-        save_comparison(args.comparison_file, comparison)
-        print(f"saved_comparison={args.comparison_file}")
-    for opponent_name, summary in comparison["opponents"].items():
-        print(
-            f"opponent={opponent_name} "
-            f"wins={summary['candidate_wins']} "
-            f"draws={summary['candidate_draws']} "
-            f"losses={summary['candidate_losses']} "
-            f"defeated_by_least_candidates={summary['defeated_by_least_candidates']}"
+    if not args.skip_comparison:
+        evaluations = searcher.population.evals.as_subclass(torch.Tensor)
+        comparison_novelty = searcher._compute_dominated_novelty(
+            evaluations[:, 0],
+            evaluations[:, 1:],
         )
+        candidate_indices = searcher._select_survivors(
+            comparison_novelty,
+            count=args.comparison_count,
+        ).tolist()
+        comparison = compare_candidates(
+            problem,
+            searcher.population,
+            candidate_indices,
+            opponent_names,
+            opponents,
+            videos_dir=args.comparison_videos,
+            step_speed=args.comparison_step_speed,
+        )
+        if args.comparison_file:
+            save_comparison(args.comparison_file, comparison)
+            print(f"saved_comparison={args.comparison_file}")
+        for opponent_name, summary in comparison["opponents"].items():
+            print(
+                f"opponent={opponent_name} "
+                f"wins={summary['candidate_wins']} "
+                f"draws={summary['candidate_draws']} "
+                f"losses={summary['candidate_losses']} "
+                f"defeated_by_least_candidates={summary['defeated_by_least_candidates']}"
+            )
 
 
 if __name__ == "__main__":
