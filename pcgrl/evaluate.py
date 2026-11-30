@@ -8,8 +8,8 @@ from gym_microrts import microrts_ai
 
 from agents import ControllerAgent
 from recorder import GameRecorder
-from diversity.example_metrics import EarlyEconomyVsLateEconomy, HeavyVsLight, RangedVsMelee, WorkersVsCombatants
 from game import Game, GameConfig
+from diversity.diversity_metrics import EarlyEconomyVsLateEconomy, HeavyVsLight, RangedVsMelee, WorkersVsCombatants
 
 # Games against a bot are deterministic, so different maps (not reps) give different games: 10 maps = 10 games
 # Variant A is skipped: it is identical to basesWorkers8x8.xml
