@@ -64,6 +64,13 @@ from neuroevolution_dns.checkpoint import (
 from neuroevolution_dns.comparison import compare_candidates, save_comparison
 from neuroevolution_dns.convlstm_problem import ConvLSTMProblem
 from neuroevolution_dns.neuroevolution import DominatedNoveltySearch
+from neuroevolution_dns.fitness_evaluator import (
+    FitnessEvaluator,
+    WinOrMaximalDominance,
+    MeanForceRatio,
+    EqualChallengeRatio,
+    MaximalDominanceRatio,
+)
 
 
 DEFAULT_OPPONENTS = ( #lightRushAI POHeavyRush PORangedRush POWorkerRush coacAI 
@@ -74,6 +81,29 @@ DEFAULT_OPPONENTS = ( #lightRushAI POHeavyRush PORangedRush POWorkerRush coacAI
     "coacAI",
 )
 
+def resolve_fitness_evaluator(name, game: Game) -> FitnessEvaluator:
+    if name == "mean_force_ratio":
+        return MeanForceRatio(game, agent_player_num=0)
+    elif name == "maximal_dominance":
+        return MaximalDominanceRatio(
+            MeanForceRatio(game, agent_player_num=0),
+            game,
+            agent_player_num=0,
+        )
+    elif name == "equal_challenge":
+        return EqualChallengeRatio(
+            MeanForceRatio(game, agent_player_num=0),
+            game,
+            agent_player_num=0
+        )
+    elif name == "win_or_maximal_dominance":
+        return WinOrMaximalDominance(
+            MeanForceRatio(game, agent_player_num=0),
+            game,
+            agent_player_num=0,
+        )
+    else:
+        raise ValueError(f"Unknown fitness evaluator: {name}")
 
 def resolve_device(name):
     if name == "cuda" and not torch.cuda.is_available():
@@ -193,6 +223,29 @@ def main():
         dest="single_opponent",
         help="Deprecated single-opponent alias for --opponents.",
     )
+    parser.add_argument(
+        "--target-win-rate",
+        type=float,
+        default=1.0,
+        help="Target win rate for fitness (0.0-1.0). 1.0 maximizes wins; 0.5 targets a balanced challenge.",
+    )
+    parser.add_argument(
+        "--challenge-weight",
+        type=float,
+        default=0.0,
+        help="Weight given to challenge fitness when combining it with the existing fitness (0.0-1.0).",
+    )
+    parser.add_argument(
+        "--fitness-evaluator",
+        choices=(
+            "mean_force_ratio",
+            "maximal_dominance",
+            "equal_challenge",
+            "win_or_maximal_dominance",
+        ),
+        default="win_or_maximal_dominance",
+        help="Fitness evaluator used to score individual games.",
+    )
     parser.add_argument("--checkpoint-every", type=int, default=1)
     parser.add_argument("--log-every", type=int, default=1)
     parser.add_argument("--log-file", help="Append generation records as JSON Lines.")
@@ -265,6 +318,9 @@ def main():
 
     problem = ConvLSTMProblem(
         opponents=opponents,
+        fitness_evaluator=resolve_fitness_evaluator(args.fitness_evaluator, game),
+        target_win_rate=args.target_win_rate,
+        challenge_weight=args.challenge_weight,
         device=resolve_device(args.device),
         num_actors=args.num_actors,
         num_gpus_per_actor=args.num_gpus_per_actor,

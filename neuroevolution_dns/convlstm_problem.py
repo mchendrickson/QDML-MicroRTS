@@ -11,7 +11,6 @@ from neuroevolution_dns.fitness_evaluator import (
     FitnessEvaluator,
     WinOrMaximalDominance,
     MeanForceRatio,
-    MaximalDominanceRatio,
 )
 
 
@@ -19,6 +18,8 @@ class ConvLSTMProblem(NEProblem):
     def __init__(
         self,
         game: Game,
+        target_win_rate: float = 1.0,
+        challenge_weight: float = 0.0,
         opponent=microrts_ai.lightRushAI,   # TODO: Deprecated instantly, remove.
         opponents=None,
         # device=None,
@@ -33,16 +34,14 @@ class ConvLSTMProblem(NEProblem):
         # Aim for dominance and victory by default, but allow for custom fitness evaluation.
         self.fitness_evaluator = fitness_evaluator
         if fitness_evaluator is None:
-            # self.fitness_evaluator = MaximalDominanceRatio(
-            #     MeanForceRatio(self.game, agent_player_num=0),  # Assuming the agent is player 0
-            #     self.game,
-            #     agent_player_num=0
-            # )   
             self.fitness_evaluator = WinOrMaximalDominance(
                 MeanForceRatio(self.game, agent_player_num=0),
                 self.game,
                 agent_player_num=0,
-            )         
+            )
+            
+        self.target_win_rate = target_win_rate
+        self.challenge_weight = challenge_weight
         
         self.opponents = tuple(opponents) if opponents is not None else (opponent,)
         if not self.opponents:
@@ -90,34 +89,53 @@ class ConvLSTMProblem(NEProblem):
 
     def evaluate_network(self, network):
         scores = []
-        
+        wins = 0
+
         evaluation_device = self._get_evaluation_device()
-        
-        self.game.p0 = ConvLSTMAgent(policy=network,
-                                    #  device=self.policy_device
-                                        device=evaluation_device
-                                     )
+        self.game.p0 = ConvLSTMAgent(
+            policy=network,
+            device=evaluation_device,
+        )
+
         for opponent in self.opponents:
             self.game.p1 = opponent
-            # Record the game and calculate fitness.
             trajectories = self.diversity_evaluator.record_game(self.game)
-            
-            # Calculate diversity metrics using the existing trajectories.
+
             diversity_scores = np.array([
                 metric.score_games([trajectories[0]])
                 for metric in self.diversity_evaluator.metrics
             ], dtype=np.float32)
-            
-            # Calculate the fitness of the agent against the current opponent.
+
+            outcome = self.fitness_evaluator.get_outcome(trajectories)
+            if outcome == self.fitness_evaluator.outcome.WIN:
+                wins += 1
+
             fitness = self.fitness_evaluator(0.5, 0.5, trajectories)
+
             scores.append(np.append(diversity_scores, fitness))
 
+        # Preserve existing aggregation of fitness and descriptors.
         score = self.aggregate_scores(scores)
-        fitness = score[-1]
+
+        # Calculate challenge fitness across all opponents.
+        win_rate = wins / len(self.opponents)
+        target = self.target_win_rate
+
+        challenge_fitness = (
+            1.0 - abs(win_rate - target) / max(target, 1.0 - target)
+            if target not in (0.0, 1.0)
+            else (1.0 if win_rate == target else 0.0)
+        )
+
+        # Combine challenge fitness with existing fitness.
+        fitness = (
+            self.challenge_weight * challenge_fitness
+            + (1.0 - self.challenge_weight) * score[-1]
+        )
+
         behavior_descriptor = score[:-1]
-        
-        eval_result = torch.tensor(
+
+        return torch.tensor(
             [fitness, *behavior_descriptor],
             dtype=torch.float32,
         )
-        return eval_result
