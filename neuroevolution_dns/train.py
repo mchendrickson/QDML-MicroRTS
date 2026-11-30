@@ -144,10 +144,19 @@ def population_diversity(searcher):
             ).unbind()
         ]
         mean_pairwise_distance = float(upper_triangle.mean().item())
+        
+    # Compute mean and max novelty, ignoring infinite values, unless all values are infinite.
+    finite_novelty = novelty[torch.isfinite(novelty)]
+    if len(finite_novelty) == 0:
+        mean_novelty = float("inf")
+        max_novelty = float("inf")
+    else:
+        mean_novelty = float(finite_novelty.mean().item())
+        max_novelty = float(finite_novelty.max().item())
 
     return {
-        "mean_novelty": float(novelty.mean().item()),
-        "max_novelty": float(novelty.max().item()),
+        "mean_novelty": mean_novelty,
+        "max_novelty": max_novelty,
         "mean_pairwise_distance": mean_pairwise_distance,
     }
 
@@ -186,7 +195,7 @@ def main():
     parser.add_argument("--log-every", type=int, default=1)
     parser.add_argument("--log-file", help="Append generation records as JSON Lines.")
     parser.add_argument("--profile", help="Write a cProfile report to this path.")
-    parser.add_argument("--k", type=int, default=5, help="Nearest neighbors used for novelty.")
+    parser.add_argument("--k", type=int, default=-1, help="Nearest neighbors used for novelty.")
     parser.add_argument("--num-actors", type=int, default=0,
                         help="Parallel EvoTorch evaluation actors; 0 evaluates in this process.")
     parser.add_argument(
@@ -217,6 +226,10 @@ def main():
         parser.error("--num-actors must be non-negative")
     if args.comparison_count < 1 or args.comparison_count > args.popsize:
         parser.error("--comparison-count must be between 1 and --popsize")
+    if args.k < 1:
+        args.k = args.popsize // 4  # Default k to 25% of the population size, rounded down.
+    if args.k < 1:
+        args.k = 1
     opponent_names = [args.single_opponent] if args.single_opponent else args.opponents
     opponents = resolve_opponents(opponent_names)
 
@@ -229,8 +242,8 @@ def main():
     )
 
     problem = ConvLSTMProblem(
-        map_path=args.map_path,
-        max_steps=args.max_steps,
+        # map_path=args.map_path,
+        # max_steps=args.max_steps,
         opponents=opponents,
         device=resolve_device(args.device),
         num_actors=args.num_actors,

@@ -162,8 +162,8 @@ class MeanForceRatio(FitnessEvaluator):
         # Start index at 15 to capture only non-resource unit types:
         # base, barracks, worker, light, heavy, ranged
         if self.cost_mask is None or self.inv_max_hp_mask is None:
-            self.cost_mask = torch.from_numpy(self.game.info.get_unit_cost_mask()).float()[..., 15:21]  
-            self.inv_max_hp_mask = torch.from_numpy(self.game.info.get_unit_max_hp_mask()).float()[..., 15:21]
+            self.cost_mask = torch.from_numpy(self.game.info.get_unit_cost_mask).float()[..., 15:21]  
+            self.inv_max_hp_mask = torch.from_numpy(self.game.info.get_unit_max_hp_mask).float()[..., 15:21]
 
     def eval_score(self, trajectories: list[Trajectory]) -> float:
         """
@@ -213,7 +213,7 @@ class MeanForceRatio(FitnessEvaluator):
         compressed = hp_adjusted_costs.sum(dim=-1)  # Only one unit occupies a cell so this adds one number with all zeros, if there is a unit in the cell.
         
         # multiply compressed plane by each player plane. Only each player's units will be multiplied with their plane.
-        return compressed * (obs[..., 11:13] == 1).float() # player 0, player 1
+        return compressed.unsqueeze(-1) * (obs[..., 11:13] == 1).float() # player 0, player 1
         
     def get_unspent_resources(self, trajectory: Trajectory) -> torch.Tensor:
         # Convert resource histories to tensors.

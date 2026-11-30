@@ -38,7 +38,7 @@ def compare_candidates(
     if videos_path is not None:
         videos_path.mkdir(parents=True, exist_ok=True)
 
-    metrics = problem.evaluator.metrics
+    metrics = problem.diversity_evaluator.metrics
     results = []
     for candidate_index in candidate_indices:
         candidate = {
@@ -56,11 +56,11 @@ def compare_candidates(
             game = Game(
                 agent,
                 opponent,
-                problem.map_path,
+                problem.game.map_path,
                 GameConfig(
                     render=False,
                     verbose=False,
-                    max_steps=problem.max_steps,
+                    max_steps=problem.game.config.max_steps,
                 ),
             )
             winner = game.play(

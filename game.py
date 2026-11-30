@@ -238,7 +238,7 @@ class Game:
             
             # Start a new game. Returns observations of shape (num_envs, 16, 16, 27), one per Python
             # agent's slot (dummy values for bot-vs-bot)
-            self.info.reset(envs)  #obs = envs.reset()
+            obs = self.info.reset(envs)  #obs = envs.reset()
             
             total_rewards = np.zeros(envs.num_envs)  # Sum of each slot's weighted rewards over game
             winner = None  # Stays None if the game ends in a draw or hits max_steps
