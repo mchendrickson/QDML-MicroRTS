@@ -25,6 +25,12 @@ class DominatedNoveltySearch(
     than or equal to the candidate's fitness (excluding the candidate itself).
 
     Candidates with no eligible neighbors receive an infinite score.
+
+    This version is modified such that if there are multiple candidates with no eligible neighbors,
+    the ``q`` most distant of them will receive an infinite score, and the rest will receive a
+    finite score by competing with each other, just like the candidates with eligible neighbors do.
+    This ensures that the best candidates are preserved without potentially creating clusters of
+    very similar equally fit candidates.
     """
 
     def __init__(
@@ -33,18 +39,22 @@ class DominatedNoveltySearch(
         operators: list[operators.Operator],
         popsize=10,
         k=5,
+        q=1,
         **kwargs,
     ):
         if popsize < 1:
             raise ValueError("popsize must be positive")
         if k < 1:
             raise ValueError("k must be positive")
+        if q < 1:
+            raise ValueError("q must be positive")
 
         SearchAlgorithm.__init__(self, problem, **kwargs)
         SinglePopulationAlgorithmMixin.__init__(self)
 
         self.popsize = int(popsize)
         self.k = int(k)
+        self.q = int(q)
         self._operators = list(operators)
         if not self._operators:
             raise ValueError("operators must contain at least one reproduction operator")
@@ -53,27 +63,38 @@ class DominatedNoveltySearch(
     @property
     def population(self):
         return self._population
-    
-    def _eval_and_score(self, population: SolutionBatch) -> torch.Tensor:
-        """Evaluate the population and compute their DNS scores."""
+
+    def _eval_and_score(
+        self,
+        population: SolutionBatch,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Evaluate the population and return the fitness and descriptors for each candidate."""
+        # TODO: Consider removing this redundant function.
+
         self.problem.evaluate(population)
         evaluations = population.evals.as_subclass(torch.Tensor)
         fitness = evaluations[:, 0]
         descriptors = evaluations[:, 1:]
         
-        return self._compute_dominated_novelty(fitness, descriptors)
+        return fitness, descriptors  # self._compute_dominated_novelty(fitness, descriptors)
 
     def _step(self):
-        current_scores = self._eval_and_score(self._population) # TODO: see if we can cache rather than evaluate parents twice effectively. This plays two simulations as is.
+        cur_fit, cur_desc = self._eval_and_score(self._population)
+        current_scores = self._compute_dominated_novelty(cur_fit, cur_desc)
         parent_indices = self._select_reproduction_parents(current_scores)
         parents = self._population[parent_indices]
 
         children = parents
         for operator in self._operators:
-            children = operator(children)
+            result = operator(children)
+            if result is not None:
+                children = result
 
+        child_fit, child_desc = self._eval_and_score(children)
         extended_pop = SolutionBatch.cat([self._population, children])
-        dominated_novelty = self._eval_and_score(extended_pop)
+        extended_fit = torch.cat([cur_fit, child_fit])
+        extended_desc = torch.cat([cur_desc, child_desc])
+        dominated_novelty = self._compute_dominated_novelty(extended_fit, extended_desc)
         selected_indices = self._select_survivors(
             dominated_novelty,
             count=self.popsize,
@@ -107,7 +128,7 @@ class DominatedNoveltySearch(
             raise ValueError("descriptors must have shape (population, descriptor_dim)")
         if descriptors.shape[0] != fitness.shape[0]:
             raise ValueError("fitness and descriptors must have matching lengths")
-        
+
         # Row index represents the candidate, and column index represents the neighbor.
         # Entry is the distance from the candidate to the neighbor in descriptor space.
         distances = torch.cdist(descriptors, descriptors)   # Shape: (population, population).
@@ -121,7 +142,31 @@ class DominatedNoveltySearch(
         # The row index represents the candidate, and the column index represents the neighbor. 
         fitter = fitness[None, :] >= fitness[:, None] # shape: (population, population)
         fitter.fill_diagonal_(False)
+
+        # Account for cases where there are fewer candidates than k.
+        available_columns = min(self.k, descriptors.shape[0] - 1)
         
+        # If there are multiple candidates with no strictly fitter neighbors, we want to
+        # assign infinite novelty scores to the most distant of them. To do this, we will
+        # mask out the distances to candidates that have strictly fitter neighbors, and then
+        # find the nearest distances to the remaining candidates. We will then assign infinite
+        # novelty scores to the most distant of those candidates.
+        strictly_fitter = fitness[None, :] > fitness[:, None] # shape: (population, population)
+        strictly_fitter_count = strictly_fitter.sum(dim=1) # shape: (population)
+        has_strictly_fitter = strictly_fitter_count > 0 # shape: (population)
+        num_unmatched = (~has_strictly_fitter).sum().item()
+        if num_unmatched > 1:
+            _less_fit_dists = torch.clone(distances)
+            _less_fit_dists.fill_diagonal_(torch.inf)
+            _less_fit_dists = _less_fit_dists.masked_fill(has_strictly_fitter[:, None], 0.0) # shape: (population, population)
+            nearest_distances_to_unmatched = _less_fit_dists.topk(available_columns, largest=False, dim=1).values # shape: (population, available_columns)
+            unmatched_scores = (nearest_distances_to_unmatched.sum(dim=1) / available_columns).masked_fill(has_strictly_fitter, -torch.inf) # shape: (population)
+
+            # Select up to q most distant unmatched candidates to assign an infinite novelty score to.
+            most_distant_unmatched = torch.topk(unmatched_scores, min(self.q, num_unmatched), largest=True, dim=0).indices # shape: (min(q, population),)
+            inf_mask = torch.zeros_like(fitness, dtype=torch.bool) # shape: (population)
+            inf_mask[most_distant_unmatched] = True # shape: (population)
+
         # Assign infinite distance to pairings that are ineligible for comparison (i.e., where the
         # neighbor is not fitter than the candidate). This is needed as topk will sort the distances
         # and pick the smallest, so we need to ensure that ineligible comparisions are largest to
@@ -141,7 +186,6 @@ class DominatedNoveltySearch(
         )   # Shape: (population).
 
         # Get the distances to the nearest fitter neighbors.
-        available_columns = min(self.k, descriptors.shape[0])   # Account for cases where there are fewer candidates than k.
         nearest_distances = distances.topk(     
             available_columns,
             largest=False,
@@ -150,7 +194,7 @@ class DominatedNoveltySearch(
         
         # Create a tensor of neighbor indices to to use in masking out distances that exceed the
         # number of available fitter neighbors for each candidate. This ensure we do not include
-        # infinite distances when we calculate the mean distance to fitter neighbors.
+        # ineligible distances when we calculate the mean distance to fitter neighbors.
         neighbor_positions = torch.arange(
             available_columns,
             device=fitness.device,
@@ -165,13 +209,23 @@ class DominatedNoveltySearch(
         has_fitter = fitter_count > 0
         scores = scores / neighbor_count.clamp_min(1) # Divide the sum of distances by the number of that candidate's fitter neighbors, ensuring we don't divide by zero for candidates with no fitter neighbors.
         
+        if num_unmatched > 1:
+            # Assign infinite novelty scores to the q most distant, equally unmatched candidates, if any.
+            scores = torch.where(
+                inf_mask,
+                torch.full_like(scores, torch.inf),
+                scores,
+            )
+        else:
+            # Assign infinite novelty scores to the candidate with no equal/fitter neighbors.
+            scores = torch.where(
+                has_fitter,
+                scores,
+                torch.full_like(scores, torch.inf),
+            )
         # Return the scores for the candidates at the same indices, but assign infinite scores to
         # candidates with no fitter neighbors.
-        return torch.where(
-            has_fitter,
-            scores,
-            torch.full_like(scores, torch.inf),
-        )
+        return scores
 
     def _compute_novelty(
         self,

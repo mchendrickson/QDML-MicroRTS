@@ -66,7 +66,7 @@ class FitnessEvaluator(ABC):
         w_outcome: weight for the outcome component
         trajectories: list of Trajectory objects for both players
         """
-        return w_score * self.eval_score(trajectories) + w_outcome * self.get_outcome(trajectories)
+        return w_score * self.scale_score(self.eval_score(trajectories)) + w_outcome * self.get_outcome(trajectories)
     
     def get_outcome(self, trajectories: list[Trajectory]) -> float:
         """Determine the outcome of the game for the agent."""
@@ -83,6 +83,13 @@ class FitnessEvaluator(ABC):
         owner_plane = 11 + self.agent_player_num
         return obs[..., owner_plane] == 1
     
+    def scale_score(self, score: float) -> float:
+        """
+        Scales a [0, 1] score to the range [-1, 1] by default. Evaluators that need different
+        scaling should override this method.
+        """
+        return 2 * score - 1.0
+
     @abstractmethod
     def eval_score(self, trajectories: list[Trajectory]) -> float:
         """Evaluate the score based on the game state and trajectories."""
@@ -110,9 +117,9 @@ class WinOrMaximalDominance(FitnessEvaluator):
         super().__init__(game, agent_player_num, outcome)
         self.ratio_evaluator = ratio_evaluator
         self.draw_is_win = draw_is_win
-        
+
     def eval_score(self, trajectories: list[Trajectory]) -> float:
-        return 2.0 * self.ratio_evaluator.eval_score(trajectories) - 1.0
+        return self.ratio_evaluator.eval_score(trajectories)
 
     def __call__(self, w_score, w_outcome, trajectories):
         result = self.get_outcome(trajectories)
@@ -123,15 +130,15 @@ class WinOrMaximalDominance(FitnessEvaluator):
         if result == self.outcome.DRAW and self.draw_is_win:
             return self.outcome.WIN
 
-        return w_score * self.eval_score(trajectories) + w_outcome * self.get_outcome(trajectories)
+        return w_score * self.scale_score(self.eval_score(trajectories)) + w_outcome * self.get_outcome(trajectories)
 
-    
-    
+
+# TODO: scale_score() made this class redundant... maybe... We could just use MeanForceRatio with a different scale_score() implementation.
 class MaximalDominanceRatio(FitnessEvaluator):
     """
     Evaluate the agent's dominance over the opponent based on the ratio of their forces and resources.
     
-    The score is scaled to the range [-1, 1], where 1 indicates complete dominance and -1 indicates
+    The score is scaled to the range [-1, 1] (by the base class), where 1 indicates complete dominance and -1 indicates
     complete subjugation. If the Agent loses with a high average dominance, it is penalized less
     than if it loses with a low average dominance. Wining is rewarded with greater dominance
     rewarding the most.
@@ -147,9 +154,9 @@ class MaximalDominanceRatio(FitnessEvaluator):
         self.ratio_evaluator = ratio_evaluator
         
     def eval_score(self, trajectories: list[Trajectory]) -> float:
-        return 2 * self.ratio_evaluator.eval_score(trajectories) - 1.0  # Scale to [-1, 1]
-    
-    
+        return self.ratio_evaluator.eval_score(trajectories) # ratio_evaluator returns a score in [0, 1], but base class scales it to [-1, 1].
+
+
 class EqualChallengeRatio(FitnessEvaluator):
     """
     Evaluate the agent's performance in a balanced challenge scenario.
@@ -170,8 +177,12 @@ class EqualChallengeRatio(FitnessEvaluator):
         super().__init__(game, agent_player_num, outcome)
         self.ratio_evaluator = MaximalDominanceRatio(ratio_evaluator, game, agent_player_num, outcome)
         
+    def scale_score(self, score: float) -> float:
+        """Reward ratios near one half and penalize strong imbalances."""
+        return 1.0 - abs(2.0 * score - 1.0)
+
     def eval_score(self, trajectories: list[Trajectory]) -> float:
-        return 1.0 - abs(self.ratio_evaluator.eval_score(trajectories))  # Scale to [0, 1] and invert
+        return self.ratio_evaluator.eval_score(trajectories)
     
     
 class MeanForceRatio(FitnessEvaluator):
@@ -195,7 +206,10 @@ class MeanForceRatio(FitnessEvaluator):
         super().__init__(game, agent_player_num, outcome)
         self.cost_mask = None  # To be initialized in eval_score
         self.inv_max_hp_mask = None  # To be initialized in eval_score
-        
+
+    def scale_score(self, score: float) -> float:
+        return score # [0, 1] range by design, but can be changed if needed.
+
     def _init_masks_lazily(self):
         # Start index at 15 to capture only non-resource unit types:
         # base, barracks, worker, light, heavy, ranged
@@ -283,3 +297,80 @@ class MeanForceRatio(FitnessEvaluator):
     def hp_adjusted_cost(self, hp_fraction: torch.Tensor) -> torch.Tensor:
         """Return the cost of each unit type in each cell, adjusted by its current HP fraction."""
         return self.cost_mask * hp_fraction
+
+
+class ProgressiveMeanForceRatio(MeanForceRatio):
+    """Score force reductions according to whether the agent is ahead or behind."""
+
+    def scale_score(self, score: float) -> float:
+        return score
+
+    def eval_score(self, trajectories: list[Trajectory]) -> float:
+        """Average positive force events while ahead and negative ones while behind."""
+        self._init_masks_lazily()
+
+        agent_trajectory = next(
+            t for t in trajectories
+            if t.player == self.agent_player_num
+        )
+        opponent_trajectory = next(
+            t for t in trajectories
+            if t.player == self.opponent_player_num
+        )
+
+        obs = torch.as_tensor(agent_trajectory.obs, dtype=torch.float32)
+        forces = self.player_force_planes(obs).sum(dim=(1, 2))
+
+        agent_resources = self.get_unspent_resources(agent_trajectory)
+        opponent_resources = self.get_unspent_resources(opponent_trajectory)
+        forces[:, self.agent_player_num] += agent_resources * 0.5
+        forces[:, self.opponent_player_num] += opponent_resources * 0.5
+
+        agent_force = forces[:, self.agent_player_num]
+        opponent_force = forces[:, self.opponent_player_num]
+        agent_change = agent_force[1:] - agent_force[:-1]
+        opponent_change = opponent_force[1:] - opponent_force[:-1]
+
+        positive_events = (
+            (agent_force[1:] > opponent_force[1:])
+            & (opponent_change < 0)
+        )
+        negative_events = (
+            (agent_force[1:] < opponent_force[1:])
+            & (agent_change < 0)
+        )
+
+        total_force = (agent_force[1:] + opponent_force[1:]).clamp_min(1e-8)
+        positive_rewards = (
+            agent_force[1:] / total_force
+        ) * positive_events.float()
+        negative_rewards = (
+            opponent_force[1:] / total_force
+        ) * negative_events.float()
+        num_events = positive_events.sum() + negative_events.sum()
+
+        if num_events == 0:
+            return 0.0
+
+        return ((positive_rewards.sum() - negative_rewards.sum()) / num_events).item()
+
+
+class EqualProgressRatio(EqualChallengeRatio):
+    """Reward progress while favoring a balanced force ratio."""
+
+    def scale_score(self, score: float) -> float:
+        """Convert the signed progressive score to a balance score in [0, 1]."""
+        return 1.0 - abs(score)
+
+    def __init__(
+        self,
+        game: Game,
+        agent_player_num: int,
+        outcome: Outcome = Outcome,
+    ):
+        ratio_evaluator = ProgressiveMeanForceRatio(
+            game,
+            agent_player_num,
+            outcome,
+        )
+        super().__init__(ratio_evaluator, game, agent_player_num, outcome)

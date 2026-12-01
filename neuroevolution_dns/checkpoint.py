@@ -48,9 +48,11 @@ def save_training_checkpoint(
     max_steps,
     crossover=False,
     opponents=None,
+    training_config=None,
 ):
     """Save the current best policy and search state to resume training."""
     population = searcher.population
+    training_config = dict(training_config or {})
     best_index = population.argbest()
     population_evals = _plain_tensor(population.evals)
     if population_evals.ndim == 1:
@@ -59,7 +61,7 @@ def save_training_checkpoint(
         best_fitness = population_evals[best_index, 0]
 
     payload = {
-        "format_version": 7,
+        "format_version": 8,
         "algorithm": type(searcher).__name__,
         "parameters": _plain_tensor(population.values[best_index]),
         "fitness": float(best_fitness),
@@ -68,9 +70,15 @@ def save_training_checkpoint(
         "max_steps": int(max_steps),
         "crossover": bool(crossover),
         "opponents": list(opponents) if opponents is not None else None,
+        "training_config": training_config,
         "population_values": _plain_tensor(population.values),
         "population_evals": population_evals,
         "torch_rng_state": torch.get_rng_state(),
+        "torch_cuda_rng_states": (
+            torch.cuda.get_rng_state_all()
+            if training_config.get("device") == "cuda" and torch.cuda.is_available()
+            else None
+        ),
     }
     _atomic_save(payload, path)
 
@@ -112,6 +120,6 @@ def save_quality_diverse_checkpoint(
 def load_best(path):
     """Load either a policy-only or resumable checkpoint."""
     checkpoint = torch.load(path, map_location="cpu")
-    if checkpoint.get("format_version") not in (1, 2, 3, 4, 5, 6, 7):
+    if checkpoint.get("format_version") not in (1, 2, 3, 4, 5, 6, 7, 8):
         raise ValueError(f"Unsupported checkpoint format: {path}")
     return checkpoint

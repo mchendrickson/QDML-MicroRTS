@@ -65,11 +65,13 @@ from neuroevolution_dns.comparison import compare_candidates, save_comparison
 from neuroevolution_dns.convlstm_problem import ConvLSTMProblem
 from neuroevolution_dns.neuroevolution import DominatedNoveltySearch
 from neuroevolution_dns.fitness_evaluator import (
+    EqualProgressRatio,
     FitnessEvaluator,
     WinOrMaximalDominance,
     MeanForceRatio,
     EqualChallengeRatio,
     MaximalDominanceRatio,
+    ProgressiveMeanForceRatio,
 )
 
 
@@ -102,6 +104,10 @@ def resolve_fitness_evaluator(name, game: Game) -> FitnessEvaluator:
             game,
             agent_player_num=0,
         )
+    elif name == "equal_progress":
+        return EqualProgressRatio(game, agent_player_num=0)
+    elif name == "progressive_mean_force":
+        return ProgressiveMeanForceRatio(game, agent_player_num=0)
     else:
         raise ValueError(f"Unknown fitness evaluator: {name}")
 
@@ -128,7 +134,7 @@ def write_log(path, record):
             file.write(json.dumps(record) + "\n")
 
 
-def make_searcher(problem, popsize, k, crossover=False):
+def make_searcher(problem, popsize, k, crossover=False, q=1):
     if crossover and popsize < 2:
         raise ValueError("crossover requires popsize to be at least 2")
     operators = []
@@ -153,6 +159,7 @@ def make_searcher(problem, popsize, k, crossover=False):
         operators=operators,
         popsize=popsize,
         k=k,
+        q=q,
     )
 
 
@@ -223,17 +230,23 @@ def main():
         dest="single_opponent",
         help="Deprecated single-opponent alias for --opponents.",
     )
+    # parser.add_argument(
+    #     "--target-win-rate",
+    #     type=float,
+    #     default=1.0,
+    #     help="Target win rate for fitness (0.0-1.0). 1.0 maximizes wins; 0.5 targets a balanced challenge.",
+    # )
+    # parser.add_argument(
+    #     "--challenge-weight",
+    #     type=float,
+    #     default=0.0,
+    #     help="Weight given to win rate when combining it with the existing fitness (0.0-1.0).",
+    # )
     parser.add_argument(
-        "--target-win-rate",
+        "--outcome-weight",
         type=float,
-        default=1.0,
-        help="Target win rate for fitness (0.0-1.0). 1.0 maximizes wins; 0.5 targets a balanced challenge.",
-    )
-    parser.add_argument(
-        "--challenge-weight",
-        type=float,
-        default=0.0,
-        help="Weight given to challenge fitness when combining it with the existing fitness (0.0-1.0).",
+        default=0.5,
+        help="Weight given to the outcome of a game for fitness. (0.0-1.0).",
     )
     parser.add_argument(
         "--fitness-evaluator",
@@ -242,6 +255,8 @@ def main():
             "maximal_dominance",
             "equal_challenge",
             "win_or_maximal_dominance",
+            "equal_progress",
+            "progressive_mean_force",
         ),
         default="win_or_maximal_dominance",
         help="Fitness evaluator used to score individual games.",
@@ -251,6 +266,7 @@ def main():
     parser.add_argument("--log-file", help="Append generation records as JSON Lines.")
     parser.add_argument("--profile", help="Write a cProfile report to this path.")
     parser.add_argument("--k", type=int, default=-1, help="Nearest neighbors used for novelty.")
+    parser.add_argument("--q", type=int, default=1, help="Number of candidates with no eligible neighbors to receive infinite scores.")
     parser.add_argument("--num-actors", type=int, default=0,
                         help="Parallel EvoTorch evaluation actors; 0 evaluates in this process.")
     parser.add_argument(
@@ -286,6 +302,10 @@ def main():
     args = parser.parse_args()
     if args.checkpoint_every < 1 or args.log_every < 1:
         parser.error("--checkpoint-every and --log-every must be positive")
+    if not 0.0 <= args.outcome_weight <= 1.0:
+        parser.error("--outcome-weight must be between 0.0 and 1.0")
+    if args.q < 1:
+        parser.error("--q must be positive")
     if args.subset_size < 1 or args.subset_size > args.popsize:
         parser.error("--subset-size must be between 1 and --popsize")
     if args.num_actors < 0:
@@ -319,8 +339,9 @@ def main():
     problem = ConvLSTMProblem(
         opponents=opponents,
         fitness_evaluator=resolve_fitness_evaluator(args.fitness_evaluator, game),
-        target_win_rate=args.target_win_rate,
-        challenge_weight=args.challenge_weight,
+        # target_win_rate=args.target_win_rate,
+        # challenge_weight=args.challenge_weight,
+        outcome_weight=args.outcome_weight,
         device=resolve_device(args.device),
         num_actors=args.num_actors,
         num_gpus_per_actor=args.num_gpus_per_actor,
@@ -330,7 +351,8 @@ def main():
         problem,
         args.popsize,
         args.k,
-        args.crossover,
+        crossover=args.crossover,
+        q=args.q,
     )
 
     first_generation = 1
@@ -348,6 +370,44 @@ def main():
                 "Checkpoint opponents do not match --opponents. "
                 "Resume with the original opponent list."
             )
+        if checkpoint.get("map_path") != args.map_path:
+            raise ValueError(
+                "Checkpoint map does not match --map. "
+                "Resume with the original map."
+            )
+        if checkpoint.get("max_steps") != args.max_steps:
+            raise ValueError(
+                "Checkpoint max_steps does not match --max-steps. "
+                "Resume with the original step limit."
+            )
+        saved_config = checkpoint.get("training_config")
+        expected_config = {
+            "k": args.k,
+            "q": args.q,
+            "fitness_evaluator": args.fitness_evaluator,
+            "outcome_weight": args.outcome_weight,
+            "device": args.device,
+            "num_actors": args.num_actors,
+            "num_gpus_per_actor": args.num_gpus_per_actor,
+        }
+        if saved_config is None:
+            if checkpoint["format_version"] >= 8:
+                raise ValueError("Checkpoint is missing its training configuration")
+            print(
+                "warning: legacy checkpoint does not record all training settings; "
+                "resume configuration cannot be fully verified"
+            )
+        else:
+            mismatched_settings = [
+                key
+                for key, expected_value in expected_config.items()
+                if key not in saved_config or saved_config[key] != expected_value
+            ]
+            if mismatched_settings:
+                raise ValueError(
+                    "Checkpoint training settings do not match: "
+                    f"{', '.join(mismatched_settings)}. Resume with the original settings."
+                )
         if "population_values" not in checkpoint:
             raise ValueError("Checkpoint does not contain a resumable population")
         if checkpoint["population_values"].shape != searcher.population.values.shape:
@@ -367,6 +427,9 @@ def main():
         # EvoTorch does not expose a public setter for this counter.
         searcher._steps_count = int(checkpoint["generation"])
         torch.set_rng_state(checkpoint["torch_rng_state"])
+        cuda_rng_states = checkpoint.get("torch_cuda_rng_states")
+        if cuda_rng_states is not None:
+            torch.cuda.set_rng_state_all(cuda_rng_states)
         first_generation = int(checkpoint["generation"]) + 1
         print(f"Resuming from generation {checkpoint['generation']}")
 
@@ -400,6 +463,15 @@ def main():
                     args.max_steps,
                     args.crossover,
                     opponent_names,
+                    training_config={
+                        "k": args.k,
+                        "q": args.q,
+                        "fitness_evaluator": args.fitness_evaluator,
+                        "outcome_weight": args.outcome_weight,
+                        "device": args.device,
+                        "num_actors": args.num_actors,
+                        "num_gpus_per_actor": args.num_gpus_per_actor,
+                    },
                 )
             if generation % args.log_every == 0 or final_generation:
                 write_log(args.log_file, record)
@@ -459,7 +531,8 @@ def main():
                 f"wins={summary['candidate_wins']} "
                 f"draws={summary['candidate_draws']} "
                 f"losses={summary['candidate_losses']} "
-                f"defeated_by_least_candidates={summary['defeated_by_least_candidates']}"
+                f"win_rate={summary['win_rate']:.3f} "
+                f"mean_win_loss={summary['mean_win_loss']:.3f}"
             )
 
 

@@ -9,6 +9,10 @@ import torch
 
 from neuroevolution_dns.convlstm_policy import ConvLSTMPolicy
 from neuroevolution_dns.convlstm_problem import ConvLSTMProblem
+from neuroevolution_dns.fitness_evaluator import (
+    EqualChallengeRatio,
+    EqualProgressRatio,
+)
 from neuroevolution_dns.neuroevolution import DominatedNoveltySearch
 
 
@@ -104,6 +108,19 @@ class DominatedNoveltySearchTests(unittest.TestCase):
 
         self.assertTrue(torch.isinf(scores[0]))
 
+    def test_q_selects_multiple_distant_top_fitness_candidates(self):
+        searcher = DominatedNoveltySearch.__new__(DominatedNoveltySearch)
+        searcher.k = 2
+        searcher.q = 2
+        fitness = torch.tensor([3.0, 3.0, 3.0, 1.0])
+        descriptors = torch.tensor([[0.0], [1.0], [10.0], [20.0]])
+
+        scores = searcher._compute_dominated_novelty(fitness, descriptors)
+
+        self.assertTrue(torch.isinf(scores[0]))
+        self.assertTrue(torch.isinf(scores[2]))
+        self.assertTrue(torch.isfinite(scores[1]))
+
     def test_reproduction_uses_top_half_of_dns_scores(self):
         searcher = DominatedNoveltySearch.__new__(DominatedNoveltySearch)
         searcher.k = 2
@@ -133,6 +150,22 @@ class ConvLSTMProblemTests(unittest.TestCase):
                 torch.tensor([0.5, 0.0, 0.5]),
             )
         )
+
+
+class FitnessScalingTests(unittest.TestCase):
+    def test_equal_challenge_rewards_balanced_force_ratios(self):
+        scale = EqualChallengeRatio.scale_score
+
+        self.assertEqual(scale(None, 0.5), 1.0)
+        self.assertEqual(scale(None, 0.0), 0.0)
+        self.assertEqual(scale(None, 1.0), 0.0)
+
+    def test_equal_progress_rewards_neutral_progress(self):
+        scale = EqualProgressRatio.scale_score
+
+        self.assertEqual(scale(None, 0.0), 1.0)
+        self.assertEqual(scale(None, -1.0), 0.0)
+        self.assertEqual(scale(None, 1.0), 0.0)
 
 
 if __name__ == "__main__":

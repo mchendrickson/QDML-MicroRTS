@@ -9,8 +9,6 @@ Examples:
 """
 import argparse
 
-from gym_microrts import microrts_ai
-
 from game import Game, GameConfig
 from neuroevolution_dns.checkpoint import (
     load_best,
@@ -111,9 +109,18 @@ def main():
         map_path = args.map_path or "maps/8x8/basesWorkers8x8Obstacle.xml"
         train_steps = args.train_steps
 
-    problem = ConvLSTMProblem(
+    game = Game(
+        p0=None,
+        p1=None,
         map_path=map_path,
-        max_steps=train_steps,
+        config=GameConfig(
+            render=False,
+            verbose=False,
+            max_steps=train_steps,
+        ),
+    )
+    problem = ConvLSTMProblem(
+        game=game,
         opponents=opponents,
         device=device,
     )
@@ -170,6 +177,15 @@ def main():
                 args.train_steps,
                 args.crossover,
                 opponent_names,
+                training_config={
+                    "k": args.k,
+                    "q": 1,
+                    "fitness_evaluator": "win_or_maximal_dominance",
+                    "outcome_weight": 0.5,
+                    "device": device,
+                    "num_actors": 0,
+                    "num_gpus_per_actor": None,
+                },
             )
             print(
                 f"generation={generation} "
