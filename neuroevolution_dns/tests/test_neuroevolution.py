@@ -4,14 +4,20 @@ Run with:
     python -m unittest neuroevolution_dns.tests.test_neuroevolution
 """
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
+import numpy as np
 import torch
+from evotorch.operators import GaussianMutation
 
 from neuroevolution_dns.convlstm_policy import ConvLSTMPolicy
 from neuroevolution_dns.convlstm_problem import ConvLSTMProblem
+from neuroevolution_dns.convlstm_problem import SELF_PLAY_OPPONENT
 from neuroevolution_dns.fitness_evaluator import (
     EqualChallengeRatio,
     EqualProgressRatio,
+    MeanForceRatio,
 )
 from neuroevolution_dns.neuroevolution import DominatedNoveltySearch
 
@@ -136,7 +142,7 @@ class DominatedNoveltySearchTests(unittest.TestCase):
 
 
 class ConvLSTMProblemTests(unittest.TestCase):
-    def test_scores_are_averaged_across_opponents(self):
+    def test_scores_are_averaged_across_maps(self):
         scores = ConvLSTMProblem.aggregate_scores(
             [
                 [1.0, 0.5, 1.0],
@@ -166,6 +172,375 @@ class FitnessScalingTests(unittest.TestCase):
         self.assertEqual(scale(None, 0.0), 1.0)
         self.assertEqual(scale(None, -1.0), 0.0)
         self.assertEqual(scale(None, 1.0), 0.0)
+
+
+class PopulationOpponentTests(unittest.TestCase):
+    def test_population_is_split_into_balanced_contiguous_buckets(self):
+        problem = ConvLSTMProblem.__new__(ConvLSTMProblem)
+        problem.population_size = 8
+        problem.opponents = tuple(range(6))
+
+        buckets = [
+            problem._opponent_bucket(candidate_index)
+            for candidate_index in range(problem.population_size)
+        ]
+        counts = [buckets.count(bucket) for bucket in range(len(problem.opponents))]
+
+        self.assertEqual(buckets, [0, 0, 1, 2, 3, 3, 4, 5])
+        self.assertEqual(max(counts) - min(counts), 1)
+
+    def test_self_play_partner_is_a_different_population_member(self):
+        for candidate_index in range(8):
+            partner_index = ConvLSTMProblem._sample_self_play_partner(
+                candidate_index,
+                population_size=8,
+            )
+
+            self.assertNotEqual(candidate_index, partner_index)
+            self.assertGreaterEqual(partner_index, 0)
+            self.assertLess(partner_index, 8)
+
+    def test_candidate_plays_once_on_each_configured_map(self):
+        class Metric:
+            name = "MapMetric"
+
+            def score_games(self, trajectories):
+                return trajectories[0].score
+
+        class Fitness:
+            def __call__(self, score_weight, outcome_weight, trajectories):
+                return 0.5 * (score_weight + outcome_weight) + 0.0 * len(trajectories)
+
+        class Evaluator:
+            metrics = [Metric()]
+
+            def __init__(self):
+                self.played_maps = []
+
+            def record_game(self, game):
+                self.played_maps.append(game.map_path)
+                score = 0.2 if game.map_path == "small.xml" else 0.6
+                return (
+                    SimpleNamespace(score=score),
+                    SimpleNamespace(score=score),
+                )
+
+        first_game = SimpleNamespace(
+            map_path="small.xml",
+            config=SimpleNamespace(max_steps=10, metrics=[]),
+        )
+        evaluator = Evaluator()
+        problem = ConvLSTMProblem(
+            game=first_game,
+            map_paths=["small.xml", "large.xml"],
+            population_size=4,
+            opponents=["bot0", "bot1", "bot2", "bot3"],
+            diversity_evaluator=evaluator,
+            fitness_evaluator=Fitness(),
+        )
+        population = problem.generate_batch(1)
+        problem.evaluate_population(population, candidate_buckets=[2])
+
+        self.assertEqual(
+            problem.diversity_evaluator.played_maps,
+            ["small.xml", "large.xml"],
+        )
+        self.assertEqual([game.p1 for game in problem.games], ["bot2", "bot2"])
+        self.assertTrue(
+            torch.allclose(
+                population.evals.as_subclass(torch.Tensor)[0],
+                torch.tensor([0.5, 0.4]),
+            )
+        )
+
+    def test_self_play_uses_a_distinct_policy_from_the_batch(self):
+        class Metric:
+            name = "MapMetric"
+
+            def score_games(self, trajectories):
+                return trajectories[0].score
+
+        class Evaluator:
+            metrics = [Metric()]
+
+            def __init__(self):
+                self.policy_pairs = []
+
+            def record_game(self, game):
+                self.policy_pairs.append((
+                    torch.nn.utils.parameters_to_vector(
+                        game.p0.policy.parameters()
+                    ).detach().clone(),
+                    torch.nn.utils.parameters_to_vector(
+                        game.p1.policy.parameters()
+                    ).detach().clone(),
+                ))
+                trajectory = SimpleNamespace(score=0.0)
+                return trajectory, trajectory
+
+        class Fitness:
+            def __call__(self, score_weight, outcome_weight, trajectories):
+                return (score_weight - outcome_weight) + 0.0 * len(trajectories)
+
+        game = SimpleNamespace(
+            map_path="self.xml",
+            config=SimpleNamespace(max_steps=10, metrics=[]),
+        )
+        evaluator = Evaluator()
+        problem = ConvLSTMProblem(
+            game=game,
+            opponents=[SELF_PLAY_OPPONENT],
+            population_size=2,
+            diversity_evaluator=evaluator,
+            fitness_evaluator=Fitness(),
+        )
+        problem._sample_self_play_partner = lambda candidate_index, population_size: (
+            candidate_index + 1
+        ) % population_size
+        population = problem.generate_batch(2)
+
+        problem.evaluate_population(population)
+
+        self.assertEqual(len(evaluator.policy_pairs), 2)
+        for candidate_policy, opponent_policy in evaluator.policy_pairs:
+            self.assertFalse(torch.equal(candidate_policy, opponent_policy))
+
+    def test_force_masks_broadcast_across_map_sizes(self):
+        evaluator = MeanForceRatio.__new__(MeanForceRatio)
+        evaluator.game = SimpleNamespace(
+            info=SimpleNamespace(
+                get_unit_cost_mask=np.ones((1, 8, 8, 27), dtype=np.float32),
+                get_unit_max_hp_mask=np.ones((1, 8, 8, 27), dtype=np.float32),
+            )
+        )
+        evaluator.cost_mask = None
+        evaluator.inv_max_hp_mask = None
+
+        evaluator._init_masks_lazily()
+
+        self.assertEqual(tuple(evaluator.cost_mask.shape), (1, 1, 1, 6))
+        self.assertEqual(tuple(evaluator.inv_max_hp_mask.shape), (1, 1, 1, 6))
+        self.assertEqual(
+            tuple(evaluator.hp_adjusted_cost(torch.ones((1, 16, 16, 6))).shape),
+            (1, 16, 16, 6),
+        )
+
+    def test_search_step_routes_current_and_child_batches_through_buckets(self):
+        class Metric:
+            name = "PolicyWeight"
+
+            def score_games(self, trajectories):
+                return trajectories[0].score
+
+        class Evaluator:
+            metrics = [Metric()]
+
+            def __init__(self):
+                self.opponents = []
+
+            def record_game(self, game):
+                self.opponents.append(game.p1)
+                score = next(game.p0.policy.parameters()).detach().flatten()[0].item()
+                trajectory = SimpleNamespace(score=score)
+                return trajectory, trajectory
+
+        class Fitness:
+            def __call__(self, *args):
+                return 0.0 * len(args)
+
+        game = SimpleNamespace(
+            map_path="test.xml",
+            config=SimpleNamespace(max_steps=10, metrics=[]),
+        )
+        evaluator = Evaluator()
+        problem = ConvLSTMProblem(
+            game=game,
+            opponents=["bot0", SELF_PLAY_OPPONENT],
+            population_size=4,
+            diversity_evaluator=evaluator,
+            fitness_evaluator=Fitness(),
+        )
+        searcher = DominatedNoveltySearch(
+            problem,
+            operators=[
+                GaussianMutation(
+                    problem,
+                    stdev=0.02,
+                    mutation_probability=0.05,
+                )
+            ],
+            popsize=4,
+            k=1,
+        )
+
+        searcher.step()
+
+        self.assertEqual(len(evaluator.opponents), 6)
+        self.assertEqual(evaluator.opponents[:2], ["bot0", "bot0"])
+        self.assertTrue(all(hasattr(agent, "policy") for agent in evaluator.opponents[2:4]))
+
+    def test_stratified_selection_keeps_each_opponent_represented(self):
+        searcher = DominatedNoveltySearch.__new__(DominatedNoveltySearch)
+        searcher.popsize = 4
+        searcher.k = 1
+        searcher.q = 1
+        searcher._operators = []
+        searcher._target_bucket_counts = {0: 2, 1: 2}
+        buckets = [0, 0, 1, 1]
+        fitness = torch.tensor([100.0, 90.0, -90.0, -100.0])
+        descriptors = torch.tensor([[0.0], [1.0], [0.0], [2.0]])
+
+        novelty = searcher._compute_bucketed_novelty(
+            fitness,
+            descriptors,
+            buckets,
+        )
+        selected = searcher._select_bucketed_survivors(
+            novelty,
+            buckets,
+            count=2,
+        ).tolist()
+        parents = searcher._select_reproduction_parents(novelty, buckets).tolist()
+        parent_bucket_counts = {
+            bucket: sum(buckets[index] == bucket for index in parents)
+            for bucket in (0, 1)
+        }
+
+        self.assertEqual({buckets[index] for index in selected}, {0, 1})
+        self.assertEqual(parent_bucket_counts, {0: 1, 1: 1})
+
+    def test_mixed_mode_uses_global_selection_across_opponents(self):
+        searcher = DominatedNoveltySearch.__new__(DominatedNoveltySearch)
+        searcher.opponent_mode = "mixed"
+        searcher.popsize = 4
+        searcher.k = 1
+        searcher.q = 1
+        searcher._operators = []
+        searcher._target_bucket_counts = {0: 2, 1: 2}
+        buckets = [0, 0, 1, 1]
+        scores = torch.tensor([4.0, 3.0, 2.0, 1.0])
+
+        selected = searcher.select_population(
+            scores,
+            buckets,
+            count=2,
+        )
+
+        self.assertEqual(selected.tolist(), [0, 1])
+
+    def test_shuffled_assignments_randomize_balanced_opponent_buckets(self):
+        searcher = SimpleNamespace(_target_bucket_counts={0: 2, 1: 2})
+
+        with patch(
+            "neuroevolution_dns.neuroevolution.torch.randperm",
+            side_effect=[
+                torch.tensor([0, 1]),
+                torch.tensor([1, 0, 3, 2]),
+            ],
+        ):
+            buckets = DominatedNoveltySearch._shuffled_bucket_assignments(
+                searcher,
+                4,
+            )
+
+        self.assertEqual(buckets, [1, 0, 1, 0])
+
+    def test_shuffled_child_assignments_can_cover_subset_of_opponents(self):
+        searcher = SimpleNamespace(
+            _target_bucket_counts={bucket: 1 for bucket in range(6)}
+        )
+
+        with patch(
+            "neuroevolution_dns.neuroevolution.torch.randperm",
+            side_effect=[
+                torch.tensor([5, 4, 3, 2, 1, 0]),
+                torch.tensor([2, 0, 1]),
+            ],
+        ):
+            buckets = DominatedNoveltySearch._shuffled_bucket_assignments(
+                searcher,
+                3,
+            )
+
+        self.assertEqual(buckets, [3, 5, 4])
+        self.assertEqual(len(set(buckets)), 3)
+
+    def test_mixed_mode_accepts_unbalanced_survivor_buckets(self):
+        searcher = DominatedNoveltySearch.__new__(DominatedNoveltySearch)
+        searcher.opponent_mode = "mixed"
+        searcher.popsize = 4
+        searcher._population_buckets = [0, 0, 1, 1]
+        searcher._target_bucket_counts = {0: 2, 1: 2}
+
+        searcher.set_population_buckets([0, 0, 0, 0])
+
+        self.assertEqual(searcher.population_buckets, [0, 0, 0, 0])
+
+    def test_dynamic_modes_reshuffle_current_and_child_matchups(self):
+        class Metric:
+            name = "PolicyWeight"
+
+            def score_games(self, trajectories):
+                return trajectories[0].score
+
+        class Evaluator:
+            metrics = [Metric()]
+
+            def __init__(self):
+                self.opponents = []
+
+            def record_game(self, game):
+                self.opponents.append(game.p1)
+                score = next(game.p0.policy.parameters()).detach().flatten()[0].item()
+                trajectory = SimpleNamespace(score=score)
+                return trajectory, trajectory
+
+        class Fitness:
+            def __call__(self, *args):
+                return 0.0 * len(args)
+
+        expected = ["bot1", "bot0", "bot1", "bot0"]
+        for mode in ("reshuffled", "mixed"):
+            with self.subTest(mode=mode):
+                game = SimpleNamespace(
+                    map_path="test.xml",
+                    config=SimpleNamespace(max_steps=10, metrics=[]),
+                )
+                evaluator = Evaluator()
+                problem = ConvLSTMProblem(
+                    game=game,
+                    opponents=["bot0", "bot1"],
+                    population_size=4,
+                    diversity_evaluator=evaluator,
+                    fitness_evaluator=Fitness(),
+                )
+                searcher = DominatedNoveltySearch(
+                    problem,
+                    operators=[
+                        GaussianMutation(
+                            problem,
+                            stdev=0.02,
+                            mutation_probability=0.05,
+                        )
+                    ],
+                    popsize=4,
+                    k=1,
+                    opponent_mode=mode,
+                )
+
+                with patch(
+                    "neuroevolution_dns.neuroevolution.torch.randperm",
+                    side_effect=[
+                        torch.tensor([0, 1]),
+                        torch.tensor([1, 0, 3, 2]),
+                        torch.tensor([0, 1]),
+                        torch.tensor([1, 0]),
+                    ],
+                ):
+                    searcher.step()
+
+                self.assertEqual(evaluator.opponents[:4], expected)
+                self.assertEqual(evaluator.opponents[4:], ["bot1", "bot0"])
 
 
 if __name__ == "__main__":

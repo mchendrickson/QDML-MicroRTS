@@ -4,18 +4,28 @@ The main training command is:
 
     python -m neuroevolution_dns.train --generations 20 --popsize 8
 
-By default, each candidate is evaluated against lightRushAI, POHeavyRush,
-POWorkerRush, and PORangedRush. A custom opponent list can be supplied with:
+By default, candidates remain in persistent opponent buckets and selection is
+performed within each bucket. ``--opponent-mode reshuffled`` randomizes balanced
+matchups every generation while keeping selection opponent-specific.
+``--opponent-mode mixed`` randomizes matchups and uses global selection; because
+opponent difficulties differ, this can favor candidates evaluated against easier
+opponents. A custom opponent list can be supplied with:
 
     python -m neuroevolution_dns.train \
-        --opponents lightRushAI POHeavyRush POWorkerRush PORangedRush
+        --opponents lightRushAI POHeavyRush coacAI self_play
+
+To compare mixed matchups and global selection:
+
+    python -m neuroevolution_dns.train \
+        --opponent-mode mixed \
+        --opponents lightRushAI POHeavyRush coacAI self_play
 
 Useful training options include:
 
     --crossover
         Enable simulated binary crossover before Gaussian mutation.
     --num-actors N
-        Evaluate independent candidates using N EvoTorch actors.
+        Evaluate candidate/map and final comparison jobs using N isolated Ray workers.
     --checkpoint PATH
         Save a resumable training checkpoint.
     --resume
@@ -26,6 +36,8 @@ Useful training options include:
         Save per-candidate and per-opponent comparison results as JSON.
     --comparison-videos DIRECTORY
         Save candidate/opponent comparisons as GIF files.
+    --skip-comparison-videos
+        Run final comparisons and save JSON without capturing GIFs.
 
 For example:
 

@@ -1,16 +1,29 @@
 """Compare selected policies against MicroRTS opponents and summarize results."""
+from copy import deepcopy
 import json
 from pathlib import Path
+import time
 
 import numpy as np
 from PIL import Image
+import torch
+from torch.nn.utils import vector_to_parameters
 
 from game import Game, GameConfig
 from recorder import GameRecorder
 from neuroevolution_dns.convlstm_agent import ConvLSTMAgent
+from neuroevolution_dns.convlstm_policy import ConvLSTMPolicy
+from neuroevolution_dns.convlstm_problem import SELF_PLAY_OPPONENT
 
 
 _OUTCOME_SCORES = {"win": 1.0, "draw": 0.0, "loss": -1.0}
+
+
+def _sample_other_candidate(candidate_index, population_size):
+    if population_size < 2:
+        raise ValueError("self-play comparison requires at least two candidates")
+    other_index = int(torch.randint(population_size - 1, ()).item())
+    return other_index + (other_index >= candidate_index)
 
 
 def _save_gif(frames, path, step_speed):
@@ -25,6 +38,117 @@ def _save_gif(frames, path, step_speed):
         duration=duration,
         loop=0,
     )
+
+
+def _play_match(game, map_path, metrics, video_path, step_speed):
+    frames = [] if video_path is not None else None
+    recorder = GameRecorder()
+    winner = game.play(
+        recorder=recorder,
+        frame_callback=frames.append if frames is not None else None,
+    )
+    trajectory = recorder.trajectories(winner)[0]
+    metric_scores = {
+        metric.name: float(metric.score(trajectory))
+        for metric in metrics
+    }
+    if winner == 0:
+        outcome = "win"
+    elif winner == 1:
+        outcome = "loss"
+    elif winner is None:
+        outcome = "draw"
+    else:
+        raise ValueError(f"Unexpected game winner: {winner!r}")
+
+    map_result = {
+        "map_path": str(map_path),
+        "outcome": outcome,
+        "win_loss": _OUTCOME_SCORES[outcome],
+        "metrics": metric_scores,
+    }
+    if video_path is not None:
+        _save_gif(frames, video_path, step_speed)
+        if frames:
+            map_result["video"] = str(video_path)
+    return map_result
+
+
+class ComparisonEvaluationWorker:
+    """Run comparison games in an isolated Ray worker with reusable map environments."""
+
+    def __init__(self, map_paths, max_steps, opponents, metrics, device):
+        torch.set_num_threads(1)
+        self.map_paths = tuple(map_paths)
+        self.opponents = tuple(opponents)
+        self.metrics = deepcopy(metrics)
+        self.device = torch.device(device)
+        self.games = {
+            map_index: Game(
+                None,
+                None,
+                map_path,
+                GameConfig(render=False, verbose=False, max_steps=max_steps),
+                reuse_env=True,
+            )
+            for map_index, map_path in enumerate(self.map_paths)
+        }
+
+    def evaluate(
+        self,
+        candidate_values,
+        partner_values,
+        opponent_index,
+        map_index,
+        video_path,
+        step_speed,
+    ):
+        game = self.games[map_index]
+        candidate_policy = self._parameterize(candidate_values)
+        game.p0 = ConvLSTMAgent(candidate_policy, device=self.device)
+        opponent = self.opponents[opponent_index]
+        if opponent is None:
+            if partner_values is None:
+                raise ValueError("self-play comparisons require partner parameters")
+            partner_policy = self._parameterize(partner_values)
+            game.p1 = ConvLSTMAgent(partner_policy, device=self.device)
+        else:
+            game.p1 = opponent
+        return _play_match(
+            game,
+            self.map_paths[map_index],
+            self.metrics,
+            video_path,
+            step_speed,
+        )
+
+    def _parameterize(self, values):
+        policy = ConvLSTMPolicy(input_dim=29, hidden_dim=16).to(self.device)
+        vector_to_parameters(
+            torch.as_tensor(values, dtype=torch.float32, device=self.device),
+            policy.parameters(),
+        )
+        return policy
+
+
+def _report_comparison_progress(completed, total, started, videos_enabled):
+    remaining = total - completed
+    elapsed = time.monotonic() - started
+    estimated_remaining = (
+        elapsed * remaining / completed
+        if completed
+        else 0.0
+    )
+    progress_interval = max(1, total // 25)
+    if completed != total and completed % progress_interval:
+        return
+    message = (
+        f"comparison progress: {completed}/{total} games complete; "
+        f"{remaining} games remaining; ETA {estimated_remaining:.0f}s"
+    )
+    if videos_enabled:
+        message += f"; {remaining} GIF jobs remaining"
+    print(message, flush=True)
 
 
 def _summarize_matches(matches, metric_names):
@@ -58,11 +182,22 @@ def compare_candidates(
     opponents,
     videos_dir=None,
     step_speed=30.0,
+    num_actors=0,
+    num_gpus_per_actor=None,
 ):
-    """Evaluate selected policies against each opponent and return JSON-safe data."""
+    """Evaluate selected policies and report progress as comparison games finish."""
     candidate_indices = [int(index) for index in candidate_indices]
     opponent_names = list(opponent_names)
     opponents = list(opponents)
+    if num_actors is None or int(num_actors) < 0:
+        raise ValueError("num_actors must be a non-negative integer")
+    num_actors = int(num_actors)
+    if num_gpus_per_actor is not None and (
+        float(num_gpus_per_actor) <= 0 or num_actors == 0
+    ):
+        raise ValueError(
+            "num_gpus_per_actor must be positive and requires num_actors > 0"
+        )
     if not candidate_indices:
         raise ValueError("at least one candidate is required")
     if len(opponent_names) != len(opponents) or not opponents:
@@ -80,12 +215,19 @@ def compare_candidates(
 
     metrics = problem.diversity_evaluator.metrics
     metric_names = [metric.name for metric in metrics]
+    map_paths = list(
+        getattr(problem, "map_paths", (problem.game.map_path,))
+    )
+    if not map_paths:
+        raise ValueError("at least one map is required")
     if len(set(metric_names)) != len(metric_names):
         raise ValueError("diversity metric names must be unique")
     if population.evals.shape[1] - 1 != len(metric_names):
         raise ValueError("population descriptors do not match the configured metrics")
 
-    results = []
+    results_by_index = {}
+    jobs = []
+    parameter_indices = set(candidate_indices)
     for candidate_index in candidate_indices:
         evaluation = population.evals[candidate_index].detach().cpu()
         descriptor_values = evaluation[1:].tolist()
@@ -96,71 +238,219 @@ def compare_candidates(
                 name: float(value)
                 for name, value in zip(metric_names, descriptor_values)
             },
-            "opponents": {},
+            "opponents": {
+                name: {"maps": [None] * len(map_paths)}
+                for name in opponent_names
+            },
         }
+        results_by_index[candidate_index] = candidate
+        for opponent_index, (opponent_name, opponent) in enumerate(
+            zip(opponent_names, opponents)
+        ):
+            partner_index = (
+                _sample_other_candidate(candidate_index, len(population))
+                if opponent is SELF_PLAY_OPPONENT
+                else None
+            )
+            if partner_index is not None:
+                parameter_indices.add(partner_index)
+            for map_index, map_path in enumerate(map_paths):
+                video_path = None
+                if videos_path is not None:
+                    video_name = (
+                        f"candidate_{candidate_index}_{opponent_name}_"
+                        f"{Path(map_path).stem}.gif"
+                    )
+                    video_path = str(videos_path / video_name)
+                jobs.append(
+                    {
+                        "candidate_index": candidate_index,
+                        "opponent_index": opponent_index,
+                        "map_index": map_index,
+                        "partner_index": partner_index,
+                        "video_path": video_path,
+                    }
+                )
 
-        for opponent_name, opponent in zip(opponent_names, opponents):
-            policy = problem.parameterize_net(population.values[candidate_index])
+    population_values = {
+        index: population.values[index].detach().cpu()
+        for index in parameter_indices
+    }
+    started = time.monotonic()
+    total_games = len(jobs)
+    completed_games = 0
+    print(
+        f"starting comparison: 0/{total_games} games complete; "
+        f"{total_games} games remaining; "
+        f"GIF recording {'enabled' if videos_path is not None else 'disabled'}; "
+        f"workers={num_actors or 1}"
+        + (
+            f"; {total_games} GIF jobs remaining"
+            if videos_path is not None
+            else ""
+        ),
+        flush=True,
+    )
+
+    def store_result(job, map_result):
+        candidate = results_by_index[job["candidate_index"]]
+        opponent_name = opponent_names[job["opponent_index"]]
+        if job["partner_index"] is not None:
+            map_result["self_play_opponent_index"] = job["partner_index"]
+        candidate["opponents"][opponent_name]["maps"][job["map_index"]] = map_result
+
+    if num_actors:
+        import ray
+
+        owns_ray = not ray.is_initialized()
+        workers = []
+        if owns_ray:
+            ray.init(include_dashboard=False, log_to_driver=False)
+        try:
+            available_cpus = int(ray.cluster_resources().get("CPU", 0))
+            if num_actors > available_cpus:
+                raise ValueError(
+                    f"requested {num_actors} comparison actors but Ray has "
+                    f"{available_cpus} CPU resources"
+                )
+            worker_options = {"num_cpus": 1}
+            if num_gpus_per_actor is not None:
+                available_gpus = ray.cluster_resources().get("GPU", 0.0)
+                required_gpus = float(num_gpus_per_actor) * num_actors
+                if required_gpus > available_gpus:
+                    raise ValueError(
+                        f"requested {required_gpus:g} comparison GPU resources "
+                        f"but Ray has {available_gpus:g}"
+                    )
+                worker_options["num_gpus"] = float(num_gpus_per_actor)
+            worker_config = {
+                "map_paths": map_paths,
+                "max_steps": problem.game.config.max_steps,
+                "opponents": [
+                    None if opponent is SELF_PLAY_OPPONENT else opponent
+                    for opponent in opponents
+                ],
+                "metrics": metrics,
+                "device": str(problem.device),
+            }
+            remote_worker = ray.remote(ComparisonEvaluationWorker)
+            workers = [
+                remote_worker.options(**worker_options).remote(**worker_config)
+                for _ in range(num_actors)
+            ]
+            parameter_refs = {
+                index: ray.put(values)
+                for index, values in population_values.items()
+            }
+            pending = {}
+            for job_index, job in enumerate(jobs):
+                partner_ref = (
+                    parameter_refs[job["partner_index"]]
+                    if job["partner_index"] is not None
+                    else None
+                )
+                worker = workers[job_index % num_actors]
+                result_ref = worker.evaluate.remote(
+                    parameter_refs[job["candidate_index"]],
+                    partner_ref,
+                    job["opponent_index"],
+                    job["map_index"],
+                    job["video_path"],
+                    step_speed,
+                )
+                pending[result_ref] = job
+
+            while pending:
+                ready, _ = ray.wait(list(pending), num_returns=1)
+                result_ref = ready[0]
+                job = pending.pop(result_ref)
+                store_result(job, ray.get(result_ref))
+                completed_games += 1
+                _report_comparison_progress(
+                    completed_games,
+                    total_games,
+                    started,
+                    videos_path is not None,
+                )
+        finally:
+            for worker in workers:
+                ray.kill(worker)
+            if owns_ray:
+                ray.shutdown()
+    else:
+        for job in jobs:
+            candidate_index = job["candidate_index"]
+            partner_index = job["partner_index"]
+            policy = deepcopy(
+                problem.parameterize_net(population_values[candidate_index])
+            )
             agent = ConvLSTMAgent(
                 policy=policy,
                 device=problem._get_evaluation_device(),
             )
-            frames = []
-            recorder = GameRecorder()
+            if partner_index is not None:
+                partner_policy = deepcopy(
+                    problem.parameterize_net(population_values[partner_index])
+                )
+                game_opponent = ConvLSTMAgent(
+                    policy=partner_policy,
+                    device=problem._get_evaluation_device(),
+                )
+            else:
+                game_opponent = opponents[job["opponent_index"]]
+            map_path = map_paths[job["map_index"]]
             game = Game(
                 agent,
-                opponent,
-                problem.game.map_path,
+                game_opponent,
+                map_path,
                 GameConfig(
                     render=False,
                     verbose=False,
                     max_steps=problem.game.config.max_steps,
                 ),
             )
-            winner = game.play(
-                recorder=recorder,
-                frame_callback=frames.append if videos_path is not None else None,
+            store_result(
+                job,
+                _play_match(
+                    game,
+                    map_path,
+                    metrics,
+                    job["video_path"],
+                    step_speed,
+                ),
             )
-            trajectory = recorder.trajectories(winner)[0]
-            metric_scores = {
-                metric.name: float(metric.score(trajectory))
-                for metric in metrics
-            }
-            if winner == 0:
-                outcome = "win"
-            elif winner == 1:
-                outcome = "loss"
-            elif winner is None:
-                outcome = "draw"
-            else:
-                raise ValueError(f"Unexpected game winner: {winner!r}")
+            completed_games += 1
+            _report_comparison_progress(
+                completed_games,
+                total_games,
+                started,
+                videos_path is not None,
+            )
 
-            opponent_result = {
-                "outcome": outcome,
-                "win_loss": _OUTCOME_SCORES[outcome],
-                "metrics": metric_scores,
-            }
+    results = []
+    for candidate in results_by_index.values():
+        for opponent_name in opponent_names:
+            map_results = candidate["opponents"][opponent_name]["maps"]
+            if any(map_result is None for map_result in map_results):
+                raise RuntimeError("comparison did not return every game result")
+            opponent_result = _summarize_matches(map_results, metric_names)
+            opponent_result["maps"] = map_results
             candidate["opponents"][opponent_name] = opponent_result
-
-            if videos_path is not None:
-                video_name = f"candidate_{candidate_index}_{opponent_name}.gif"
-                video_path = videos_path / video_name
-                _save_gif(frames, video_path, step_speed)
-                if frames:
-                    opponent_result["video"] = str(video_path)
-
+        candidate_matches = [
+            match
+            for opponent_result in candidate["opponents"].values()
+            for match in opponent_result["maps"]
+        ]
         candidate["summary"] = _summarize_matches(
-            list(candidate["opponents"].values()),
+            candidate_matches,
             metric_names,
         )
         results.append(candidate)
-
     opponent_summaries = {
         opponent_name: _summarize_matches(
-            [
-                candidate["opponents"][opponent_name]
-                for candidate in results
-            ],
+            [match
+             for candidate in results
+             for match in candidate["opponents"][opponent_name]["maps"]],
             metric_names,
         )
         for opponent_name in opponent_names
@@ -183,9 +473,10 @@ def compare_candidates(
         mean_descriptor_distance = 0.0
 
     return {
-        "schema_version": 2,
+        "schema_version": 3,
         "metadata": {
-            "map_path": str(problem.game.map_path),
+            "map_paths": [str(path) for path in map_paths],
+            "map_count": len(map_paths),
             "max_steps": int(problem.game.config.max_steps),
             "candidate_count": len(results),
             "opponent_names": opponent_names,

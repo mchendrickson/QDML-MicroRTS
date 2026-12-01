@@ -1,4 +1,6 @@
 """Focused tests for comparison result fields and aggregation."""
+from contextlib import redirect_stdout
+from io import StringIO
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -44,10 +46,12 @@ class ComparisonTests(unittest.TestCase):
             _get_evaluation_device=lambda: torch.device("cpu"),
         )
 
+        progress = StringIO()
         with (
             patch("neuroevolution_dns.comparison.Game", FakeGame),
             patch("neuroevolution_dns.comparison.GameRecorder", FakeRecorder),
             patch("neuroevolution_dns.comparison.ConvLSTMAgent", return_value=object()),
+            redirect_stdout(progress),
         ):
             result = compare_candidates(
                 problem,
@@ -60,7 +64,10 @@ class ComparisonTests(unittest.TestCase):
         candidate = result["candidates"][0]
         self.assertAlmostEqual(candidate["descriptors"]["Behavior"], 0.4)
         self.assertEqual(
-            [candidate["opponents"][name]["win_loss"] for name in ("wins", "losses", "draws")],
+            [
+                candidate["opponents"][name]["maps"][0]["win_loss"]
+                for name in ("wins", "losses", "draws")
+            ],
             [1.0, -1.0, 0.0],
         )
         self.assertEqual(candidate["summary"]["win_rate"], 1 / 3)
@@ -68,6 +75,8 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(candidate["summary"]["mean_metrics"], {"Behavior": 0.25})
         self.assertEqual(result["opponents"]["wins"]["candidate_wins"], 1)
         self.assertEqual(result["metadata"]["max_steps"], 100)
+        self.assertIn("3 games remaining", progress.getvalue())
+        self.assertIn("0 games remaining", progress.getvalue())
 
     def test_rejects_mismatched_opponent_names_and_instances(self):
         with self.assertRaisesRegex(ValueError, "same nonzero count"):

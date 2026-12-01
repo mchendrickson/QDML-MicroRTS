@@ -22,6 +22,7 @@ class CheckpointTests(unittest.TestCase):
 
         class Searcher:
             population = Population()
+            population_buckets = [0]
 
         config = {
             "k": 2,
@@ -31,6 +32,7 @@ class CheckpointTests(unittest.TestCase):
             "device": "cpu",
             "num_actors": 0,
             "num_gpus_per_actor": None,
+            "opponent_mode": "mixed",
         }
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "training.pt"
@@ -42,12 +44,18 @@ class CheckpointTests(unittest.TestCase):
                 max_steps=100,
                 opponents=["lightRushAI"],
                 training_config=config,
+                map_paths=["maps/test.xml", "maps/test_2.xml"],
             )
             checkpoint = load_best(path)
 
-        self.assertEqual(checkpoint["format_version"], 8)
+        self.assertEqual(checkpoint["format_version"], 11)
         self.assertEqual(checkpoint["training_config"], config)
+        self.assertEqual(
+            checkpoint["map_paths"],
+            ["maps/test.xml", "maps/test_2.xml"],
+        )
         self.assertEqual(checkpoint["generation"], 3)
+        self.assertEqual(checkpoint["population_buckets"], [0])
         self.assertIn("torch_rng_state", checkpoint)
 
 

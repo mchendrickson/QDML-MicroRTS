@@ -214,8 +214,12 @@ class MeanForceRatio(FitnessEvaluator):
         # Start index at 15 to capture only non-resource unit types:
         # base, barracks, worker, light, heavy, ranged
         if self.cost_mask is None or self.inv_max_hp_mask is None:
-            self.cost_mask = torch.from_numpy(self.game.info.get_unit_cost_mask).float()[..., 15:21]  
-            self.inv_max_hp_mask = torch.from_numpy(self.game.info.get_unit_max_hp_mask).float()[..., 15:21]
+            self.cost_mask = torch.from_numpy(
+                self.game.info.get_unit_cost_mask
+            ).float()[:, :1, :1, 15:21]
+            self.inv_max_hp_mask = torch.from_numpy(
+                self.game.info.get_unit_max_hp_mask
+            ).float()[:, :1, :1, 15:21]
 
     def eval_score(self, trajectories: list[Trajectory]) -> float:
         """

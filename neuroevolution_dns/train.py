@@ -4,16 +4,23 @@ Run this module from the repository root:
 
     python -m neuroevolution_dns.train --generations 20 --popsize 8
 
-Every candidate is evaluated against the default opponent set:
-``lightRushAI POHeavyRush POWorkerRush PORangedRush``. To use a different
-set, pass one or more names:
+By default, the population is divided into balanced opponent buckets, and
+survivors keep their bucket across generations. ``--opponent-mode`` also
+supports reshuffling balanced matchups each generation or global DNS selection.
+Each candidate plays its assigned opponent once on every configured map. The
+default opponent set is
+``lightRushAI POHeavyRush PORangedRush POWorkerRush coacAI self_play``.
+Self-play samples a different policy from the current batch.
+Parent directories for configured output files are created automatically.
+To change the opponents or maps:
 
     python -m neuroevolution_dns.train \
-        --opponents lightRushAI POHeavyRush POWorkerRush PORangedRush
+        --opponents lightRushAI POHeavyRush self_play \
+        --maps maps/8x8/basesWorkers8x8.xml maps/16x16/basesWorkers16x16.xml
 
 Common workflows:
 
-    # Enable crossover and parallel candidate evaluation.
+    # Enable crossover and two isolated candidate-evaluation workers.
     python -m neuroevolution_dns.train \
         --generations 20 --popsize 8 --crossover --num-actors 2
 
@@ -47,9 +54,9 @@ lists. The package's public classes are re-exported from
 import argparse
 import cProfile
 import json
+from pathlib import Path
 import pstats
 import time
-import ray
 
 from gym_microrts import microrts_ai
 import torch
@@ -63,6 +70,7 @@ from neuroevolution_dns.checkpoint import (
 )
 from neuroevolution_dns.comparison import compare_candidates, save_comparison
 from neuroevolution_dns.convlstm_problem import ConvLSTMProblem
+from neuroevolution_dns.convlstm_problem import SELF_PLAY_OPPONENT
 from neuroevolution_dns.neuroevolution import DominatedNoveltySearch
 from neuroevolution_dns.fitness_evaluator import (
     EqualProgressRatio,
@@ -75,12 +83,14 @@ from neuroevolution_dns.fitness_evaluator import (
 )
 
 
-DEFAULT_OPPONENTS = ( #lightRushAI POHeavyRush PORangedRush POWorkerRush coacAI 
+DEFAULT_MAP = "maps/8x8/basesWorkers8x8Obstacle.xml"
+DEFAULT_OPPONENTS = (
     "lightRushAI",
     "POHeavyRush",
     "PORangedRush",
     "POWorkerRush",
     "coacAI",
+    "self_play",
 )
 
 def resolve_fitness_evaluator(name, game: Game) -> FitnessEvaluator:
@@ -118,6 +128,8 @@ def resolve_device(name):
 
 
 def resolve_opponent(name):
+    if name == "self_play":
+        return SELF_PLAY_OPPONENT
     opponent = getattr(microrts_ai, name, None)
     if opponent is None or not callable(opponent):
         raise ValueError(f"Unknown MicroRTS opponent: {name}")
@@ -130,11 +142,20 @@ def resolve_opponents(names):
 
 def write_log(path, record):
     if path is not None:
-        with open(path, "a", encoding="utf-8") as file:
+        log_path = Path(path)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("a", encoding="utf-8") as file:
             file.write(json.dumps(record) + "\n")
 
 
-def make_searcher(problem, popsize, k, crossover=False, q=1):
+def make_searcher(
+    problem,
+    popsize,
+    k,
+    crossover=False,
+    q=1,
+    opponent_mode="persistent",
+):
     if crossover and popsize < 2:
         raise ValueError("crossover requires popsize to be at least 2")
     operators = []
@@ -160,6 +181,7 @@ def make_searcher(problem, popsize, k, crossover=False, q=1):
         popsize=popsize,
         k=k,
         q=q,
+        opponent_mode=opponent_mode,
     )
 
 
@@ -168,7 +190,11 @@ def population_diversity(searcher):
     evaluations = searcher.population.evals.as_subclass(torch.Tensor)
     descriptors = evaluations[:, 1:]
     fitness = evaluations[:, 0]
-    novelty = searcher._compute_dominated_novelty(fitness, descriptors)
+    novelty = searcher.compute_selection_scores(
+        fitness,
+        descriptors,
+        searcher.population_buckets,
+    )
 
     if len(descriptors) < 2:
         mean_pairwise_distance = 0.0
@@ -200,6 +226,38 @@ def population_diversity(searcher):
     }
 
 
+def opponent_fitness_summary(searcher, opponent_names):
+    """Report fitness statistics separately for each opponent bucket."""
+    fitness = searcher.population.evals[:, 0]
+    buckets = searcher.population_buckets
+    if buckets is None:
+        raise ValueError("opponent fitness summaries require population bucket IDs")
+
+    summary = {}
+    for bucket_index, name in enumerate(opponent_names):
+        indices = [
+            index
+            for index, bucket in enumerate(buckets)
+            if bucket == bucket_index
+        ]
+        if not indices:
+            summary[name] = {
+                "count": 0,
+                "best": None,
+                "mean": None,
+                "worst": None,
+            }
+            continue
+        bucket_fitness = fitness[indices]
+        summary[name] = {
+            "count": len(indices),
+            "best": float(bucket_fitness.max().item()),
+            "mean": float(bucket_fitness.mean().item()),
+            "worst": float(bucket_fitness.min().item()),
+        }
+    return summary
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--generations", type=int, default=20, help="Generations to run.")
@@ -223,7 +281,18 @@ def main():
         "--opponents",
         nargs="+",
         default=list(DEFAULT_OPPONENTS),
-        help="microrts_ai bots every candidate plays against.",
+        help="Evaluation opponents; use self_play to sample another population candidate.",
+    )
+    parser.add_argument(
+        "--opponent-mode",
+        choices=("persistent", "reshuffled", "mixed"),
+        default="persistent",
+        help=(
+            "persistent keeps opponent-specific niches; reshuffled randomizes "
+            "balanced assignments each generation but selects within opponents; "
+            "mixed randomizes assignments and uses global DNS selection, comparing "
+            "raw fitness across opponents of potentially different difficulty"
+        ),
     )
     parser.add_argument(
         "--opponent",
@@ -267,13 +336,20 @@ def main():
     parser.add_argument("--profile", help="Write a cProfile report to this path.")
     parser.add_argument("--k", type=int, default=-1, help="Nearest neighbors used for novelty.")
     parser.add_argument("--q", type=int, default=1, help="Number of candidates with no eligible neighbors to receive infinite scores.")
-    parser.add_argument("--num-actors", type=int, default=0,
-                        help="Parallel EvoTorch evaluation actors; 0 evaluates in this process.")
+    parser.add_argument(
+        "--num-actors",
+        type=int,
+        default=2,
+        help=(
+            "Ray workers for candidate/map evaluation and final comparisons; "
+            "use 0 to disable parallelism."
+        ),
+    )
     parser.add_argument(
         "--num-gpus-per-actor",
         type=float,
         default=None,
-        help="Fractional GPU allocation per EvoTorch actor.",
+        help="Optional GPU allocation per evaluation worker.",
     )
     parser.add_argument(
         "--crossover",
@@ -285,21 +361,35 @@ def main():
     parser.add_argument("--comparison-file",
                         help="Write post-training opponent comparison as JSON.")
     parser.add_argument("--comparison-videos",
-                        help="Directory for optional candidate/opponent GIF recordings.")
+                        help="Directory for candidate/opponent GIF recordings.")
+    parser.add_argument(
+        "--skip-comparison-videos",
+        action="store_true",
+        help="Run comparisons and save JSON without capturing GIFs.",
+    )
     parser.add_argument("--comparison-step-speed", type=float, default=30.0,
                         help="Playback rate used for comparison GIFs.")
     parser.add_argument(
         "--skip-comparison",
         action="store_true",
-        help="Skip post-training candidate comparisons.",
+        help="Skip post-training comparison games and their JSON results.",
+    )
+    parser.add_argument(
+        "--maps",
+        nargs="+",
+        help="Maps each candidate is evaluated on once per generation.",
     )
     parser.add_argument(
         "--map",
-        default="maps/8x8/basesWorkers8x8Obstacle.xml",
         dest="map_path",
-        help="MicroRTS map path.",
+        help="Single-map alias for --maps.",
     )
     args = parser.parse_args()
+    if args.opponent_mode == "mixed":
+        print(
+            "warning: mixed mode compares raw fitness across opponents of "
+            "different difficulty; this can favor easier matchups"
+        )
     if args.checkpoint_every < 1 or args.log_every < 1:
         parser.error("--checkpoint-every and --log-every must be positive")
     if not 0.0 <= args.outcome_weight <= 1.0:
@@ -317,24 +407,35 @@ def main():
             parser.error("--num-gpus-per-actor requires --num-actors > 0")
         if args.num_gpus_per_actor <= 0:
             parser.error("--num-gpus-per-actor must be positive")
+    if (
+        args.num_actors > 0
+        and args.device == "cuda"
+        and args.num_gpus_per_actor is None
+    ):
+        parser.error("--device cuda with parallel workers requires --num-gpus-per-actor")
     if args.k < 1:
         args.k = args.popsize // 4  # Default k to 25% of the population size, rounded down.
     if args.k < 1:
         args.k = 1
+    if args.maps and args.map_path:
+        parser.error("use either --maps or --map, not both")
+    map_paths = args.maps or [args.map_path or DEFAULT_MAP]
     opponent_names = [args.single_opponent] if args.single_opponent else args.opponents
+    if len(set(opponent_names)) != len(opponent_names):
+        parser.error("--opponents must not contain duplicates")
+    if args.popsize < len(opponent_names):
+        parser.error("--popsize must be at least the number of opponent buckets")
+    if "self_play" in opponent_names and args.popsize < 2:
+        parser.error("self_play requires --popsize of at least 2")
     opponents = resolve_opponents(opponent_names)
 
     game_config = GameConfig(render=False, verbose=False, max_steps=args.max_steps)
     game = Game(
         p0=None,    # Will be set in evaluate_network
-        p1=None,    # Will be set in ConvLSTMProblem.evaluate_network TODO: Need to make Game handle multiple oppnents on its own.
-        map_path=args.map_path,
+        p1=None,    # Assigned by the bucket-aware evaluator.
+        map_path=map_paths[0],
         config=game_config,
     )
-    
-    if args.num_gpus_per_actor is not None:
-        if not ray.is_initialized():
-            ray.init(num_gpus=1)
 
     problem = ConvLSTMProblem(
         opponents=opponents,
@@ -345,6 +446,8 @@ def main():
         device=resolve_device(args.device),
         num_actors=args.num_actors,
         num_gpus_per_actor=args.num_gpus_per_actor,
+        map_paths=map_paths,
+        population_size=args.popsize,
         game=game,
     )
     searcher = make_searcher(
@@ -353,6 +456,7 @@ def main():
         args.k,
         crossover=args.crossover,
         q=args.q,
+        opponent_mode=args.opponent_mode,
     )
 
     first_generation = 1
@@ -370,10 +474,14 @@ def main():
                 "Checkpoint opponents do not match --opponents. "
                 "Resume with the original opponent list."
             )
-        if checkpoint.get("map_path") != args.map_path:
+        saved_map_paths = checkpoint.get(
+            "map_paths",
+            [checkpoint.get("map_path")],
+        )
+        if saved_map_paths != map_paths:
             raise ValueError(
-                "Checkpoint map does not match --map. "
-                "Resume with the original map."
+                "Checkpoint maps do not match --maps. "
+                "Resume with the original map list."
             )
         if checkpoint.get("max_steps") != args.max_steps:
             raise ValueError(
@@ -387,9 +495,22 @@ def main():
             "fitness_evaluator": args.fitness_evaluator,
             "outcome_weight": args.outcome_weight,
             "device": args.device,
-            "num_actors": args.num_actors,
-            "num_gpus_per_actor": args.num_gpus_per_actor,
         }
+        if checkpoint.get("format_version", 0) >= 9:
+            expected_config["map_paths"] = map_paths
+        checkpoint_version = checkpoint.get("format_version", 0)
+        if checkpoint_version >= 11:
+            expected_config["opponent_mode"] = args.opponent_mode
+        elif checkpoint_version >= 10:
+            if args.opponent_mode != "persistent":
+                raise ValueError(
+                    "Legacy checkpoints only support --opponent-mode persistent"
+                )
+            expected_config["bucket_selection"] = "opponent_stratified_v1"
+        elif args.opponent_mode != "persistent":
+            raise ValueError(
+                "Legacy checkpoints only support --opponent-mode persistent"
+            )
         if saved_config is None:
             if checkpoint["format_version"] >= 8:
                 raise ValueError("Checkpoint is missing its training configuration")
@@ -424,6 +545,9 @@ def main():
             raise ValueError("Checkpoint evaluation shape does not match this problem")
         searcher.population.set_values(checkpoint["population_values"])
         searcher.population.set_evals(checkpoint["population_evals"])
+        saved_buckets = checkpoint.get("population_buckets")
+        if saved_buckets is not None:
+            searcher.set_population_buckets(saved_buckets)
         # EvoTorch does not expose a public setter for this counter.
         searcher._steps_count = int(checkpoint["generation"])
         torch.set_rng_state(checkpoint["torch_rng_state"])
@@ -442,15 +566,16 @@ def main():
 
             generation_elapsed = time.perf_counter() - generation_started
             elapsed = time.perf_counter() - started
-            population_fitness = searcher.population.evals[:, 0]
             diversity = population_diversity(searcher)
+            per_opponent_fitness = opponent_fitness_summary(
+                searcher,
+                opponent_names,
+            )
             record = {
                 "generation": generation,
                 "elapsed_seconds": elapsed,
                 "generation_seconds": generation_elapsed,
-                "population_best": float(population_fitness.max().item()),
-                "population_mean": float(population_fitness.mean().item()),
-                "population_worst": float(population_fitness.min().item()),
+                "opponent_fitness": per_opponent_fitness,
                 **diversity,
             }
             final_generation = generation == first_generation + args.generations - 1
@@ -459,10 +584,11 @@ def main():
                     args.checkpoint,
                     searcher,
                     generation,
-                    args.map_path,
+                    map_paths[0],
                     args.max_steps,
                     args.crossover,
                     opponent_names,
+                    map_paths=map_paths,
                     training_config={
                         "k": args.k,
                         "q": args.q,
@@ -471,6 +597,8 @@ def main():
                         "device": args.device,
                         "num_actors": args.num_actors,
                         "num_gpus_per_actor": args.num_gpus_per_actor,
+                        "map_paths": map_paths,
+                        "opponent_mode": args.opponent_mode,
                     },
                 )
             if generation % args.log_every == 0 or final_generation:
@@ -478,39 +606,45 @@ def main():
                 print(
                     f"generation={generation} elapsed_seconds={elapsed:.2f} "
                     f"generation_seconds={generation_elapsed:.2f} "
-                    f"population_best={record['population_best']:.3f} "
-                    f"population_mean={record['population_mean']:.3f} "
-                    f"population_worst={record['population_worst']:.3f} "
                     f"mean_novelty={record['mean_novelty']:.3f} "
                     f"max_novelty={record['max_novelty']:.3f} "
-                    f"mean_pairwise_distance={record['mean_pairwise_distance']:.3f}"
+                    f"mean_pairwise_distance={record['mean_pairwise_distance']:.3f} "
+                    f"opponent_fitness={json.dumps(per_opponent_fitness, sort_keys=True)}"
                 )
 
-    if args.profile:
-        profiler = cProfile.Profile()
-        profiler.runcall(run_training)
-        profiler.dump_stats(args.profile)
-        pstats.Stats(profiler).sort_stats("cumulative").print_stats(20)
-    else:
-        run_training()
+    try:
+        if args.profile:
+            profile_path = Path(args.profile)
+            profile_path.parent.mkdir(parents=True, exist_ok=True)
+            profiler = cProfile.Profile()
+            profiler.runcall(run_training)
+            profiler.dump_stats(str(profile_path))
+            pstats.Stats(profiler).sort_stats("cumulative").print_stats(20)
+        else:
+            run_training()
+    finally:
+        problem.close_evaluation_workers()
 
     save_quality_diverse_checkpoint(
         args.subset_checkpoint,
         searcher,
         args.subset_size,
-        args.map_path,
+        map_paths[0],
         args.max_steps,
+        map_paths=map_paths,
     )
     print(f"saved_subset={args.subset_checkpoint} size={args.subset_size}")
 
     if not args.skip_comparison:
         evaluations = searcher.population.evals.as_subclass(torch.Tensor)
-        comparison_novelty = searcher._compute_dominated_novelty(
+        comparison_novelty = searcher.compute_selection_scores(
             evaluations[:, 0],
             evaluations[:, 1:],
+            searcher.population_buckets,
         )
-        candidate_indices = searcher._select_survivors(
+        candidate_indices = searcher.select_population(
             comparison_novelty,
+            searcher.population_buckets,
             count=args.comparison_count,
         ).tolist()
         comparison = compare_candidates(
@@ -519,8 +653,14 @@ def main():
             candidate_indices,
             opponent_names,
             opponents,
-            videos_dir=args.comparison_videos,
+            videos_dir=(
+                None
+                if args.skip_comparison_videos
+                else args.comparison_videos
+            ),
             step_speed=args.comparison_step_speed,
+            num_actors=args.num_actors,
+            num_gpus_per_actor=args.num_gpus_per_actor,
         )
         if args.comparison_file:
             save_comparison(args.comparison_file, comparison)

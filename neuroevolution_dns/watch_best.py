@@ -17,7 +17,9 @@ from neuroevolution_dns.checkpoint import (
 )
 from neuroevolution_dns.convlstm_agent import ConvLSTMAgent
 from neuroevolution_dns.convlstm_problem import ConvLSTMProblem
+from neuroevolution_dns.convlstm_problem import SELF_PLAY_OPPONENT
 from neuroevolution_dns.train import (
+    DEFAULT_MAP,
     DEFAULT_OPPONENTS,
     make_searcher,
     resolve_device,
@@ -60,7 +62,12 @@ def main():
         default="runs/conv_lstm_subset.pt",
         help="Quality-diverse subset checkpoint.",
     )
-    parser.add_argument("--map", dest="map_path", help="Map path; checkpoint map is used when omitted.")
+    parser.add_argument("--maps", nargs="+", help="Maps used for training.")
+    parser.add_argument(
+        "--map",
+        dest="map_path",
+        help="Single-map alias; checkpoint maps are used when omitted.",
+    )
     parser.add_argument("--k", type=int, default=5, help="Nearest neighbors used for novelty.")
     parser.add_argument(
         "--crossover",
@@ -88,27 +95,32 @@ def main():
     opponents = resolve_opponents(opponent_names)
     if args.load_checkpoint and args.load_subset:
         parser.error("--load-checkpoint and --load-subset are mutually exclusive")
+    if args.maps and args.map_path:
+        parser.error("use either --maps or --map, not both")
 
     checkpoint = None
     subset = None
     if args.load_subset:
         subset = load_best(args.subset_checkpoint)
-        if subset.get("format_version") != 4:
+        if subset.get("format_version") not in (4, 5):
             raise ValueError("Checkpoint is not a quality-diverse subset")
         if subset.get("algorithm") != "DominatedNoveltySearch":
             raise ValueError("Subset was not created by DominatedNoveltySearch")
-        map_path = args.map_path or subset["map_path"]
+        saved_map_paths = subset.get("map_paths", [subset["map_path"]])
+        map_paths = args.maps or ([args.map_path] if args.map_path else saved_map_paths)
         train_steps = subset["max_steps"]
     elif args.load_checkpoint:
         checkpoint = load_best(args.checkpoint)
         if checkpoint.get("algorithm") != "DominatedNoveltySearch":
             raise ValueError("Checkpoint was not created by DominatedNoveltySearch")
-        map_path = args.map_path or checkpoint["map_path"]
+        saved_map_paths = checkpoint.get("map_paths", [checkpoint["map_path"]])
+        map_paths = args.maps or ([args.map_path] if args.map_path else saved_map_paths)
         train_steps = checkpoint["max_steps"]
     else:
-        map_path = args.map_path or "maps/8x8/basesWorkers8x8Obstacle.xml"
+        map_paths = args.maps or [args.map_path or DEFAULT_MAP]
         train_steps = args.train_steps
 
+    map_path = map_paths[0]
     game = Game(
         p0=None,
         p1=None,
@@ -123,7 +135,19 @@ def main():
         game=game,
         opponents=opponents,
         device=device,
+        map_paths=map_paths,
+        population_size=(
+            args.popsize
+            if not args.load_checkpoint and not args.load_subset
+            else None
+        ),
     )
+    watch_opponent = next(
+        (opponent for opponent in opponents if opponent is not SELF_PLAY_OPPONENT),
+        None,
+    )
+    if watch_opponent is None:
+        parser.error("watching requires at least one non-self-play opponent")
 
     if args.load_subset:
         parameters = subset["parameters"]
@@ -144,7 +168,7 @@ def main():
                 problem,
                 parameters[index],
                 map_path,
-                opponents[0],
+                watch_opponent,
                 args.play_steps,
                 args.step_speed,
                 f"subset policy {index}",
@@ -177,6 +201,7 @@ def main():
                 args.train_steps,
                 args.crossover,
                 opponent_names,
+                map_paths=map_paths,
                 training_config={
                     "k": args.k,
                     "q": 1,
@@ -185,6 +210,8 @@ def main():
                     "device": device,
                     "num_actors": 0,
                     "num_gpus_per_actor": None,
+                    "map_paths": map_paths,
+                    "opponent_mode": "persistent",
                 },
             )
             print(
@@ -199,6 +226,7 @@ def main():
             min(4, args.popsize),
             map_path,
             args.train_steps,
+            map_paths=map_paths,
         )
         best_parameters = searcher.population.values[best_index].clone()
 
@@ -206,7 +234,7 @@ def main():
         problem,
         best_parameters,
         map_path,
-        opponents[0],
+        watch_opponent,
         args.play_steps,
         args.step_speed,
         "the best policy",

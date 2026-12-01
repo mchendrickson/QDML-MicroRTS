@@ -1,3 +1,5 @@
+from copy import deepcopy
+
 import numpy as np
 import torch
 
@@ -12,6 +14,14 @@ from neuroevolution_dns.fitness_evaluator import (
     WinOrMaximalDominance,
     MeanForceRatio,
 )
+from neuroevolution_dns.evaluation_worker import CandidateEvaluationWorker
+
+
+class SelfPlayOpponent:
+    """Marker for an opponent sampled from the current candidate batch."""
+
+
+SELF_PLAY_OPPONENT = SelfPlayOpponent()
 
 
 class ConvLSTMProblem(NEProblem):
@@ -28,11 +38,43 @@ class ConvLSTMProblem(NEProblem):
         fitness_evaluator: FitnessEvaluator = None,
         num_actors=0,
         num_gpus_per_actor=None,
+        map_paths=None,
+        population_size=None,
     ):
         if not 0.0 <= outcome_weight <= 1.0:
             raise ValueError("outcome_weight must be between 0.0 and 1.0")
+        if num_actors is None or int(num_actors) < 0:
+            raise ValueError("num_actors must be a non-negative integer")
+        if num_gpus_per_actor is not None and (
+            float(num_gpus_per_actor) <= 0 or int(num_actors) == 0
+        ):
+            raise ValueError(
+                "num_gpus_per_actor must be positive and requires num_actors > 0"
+            )
 
-        self.game = game
+        self.map_paths = tuple(
+            str(path) for path in (map_paths if map_paths is not None else (game.map_path,))
+        )
+        if not self.map_paths:
+            raise ValueError("at least one map is required")
+        self.games = []
+        for index, map_path in enumerate(self.map_paths):
+            if index == 0 and str(game.map_path) == map_path:
+                map_game = game
+            else:
+                map_game = Game(None, None, map_path, game.config)
+            self.games.append(map_game)
+        self.game = self.games[0]
+        self.population_size = (
+            int(population_size) if population_size is not None else None
+        )
+        self.evaluation_num_actors = int(num_actors)
+        self.evaluation_num_gpus_per_actor = num_gpus_per_actor
+        if self.population_size is not None and self.population_size < 1:
+            raise ValueError("population_size must be positive")
+        self._ray = None
+        self._ray_workers = None
+        self._owns_ray = False
         
         # Aim for dominance and victory by default, but allow for custom fitness evaluation.
         self.fitness_evaluator = fitness_evaluator
@@ -51,14 +93,19 @@ class ConvLSTMProblem(NEProblem):
         self.opponents = tuple(opponents) if opponents is not None else (opponent,)
         if not self.opponents:
             raise ValueError("at least one opponent is required")
-        # self.policy_device = torch.device(
-        #     device or ("cuda" if torch.cuda.is_available() else "cpu")
-        # )
-        self.use_gpu_for_actors = num_gpus_per_actor is not None and num_gpus_per_actor > 0
+        if (
+            self.population_size is not None
+            and self.population_size < len(self.opponents)
+        ):
+            raise ValueError(
+                "population_size must be at least the number of opponents"
+            )
         self.diversity_evaluator = diversity_evaluator
         if self.diversity_evaluator is None:
             self.diversity_evaluator = DiversityEvaluator(self.game.config.metrics, num_games=1)
 
+        # Use explicit evaluation jobs; EvoTorch's built-in actors only receive network values,
+        # not the bucket and self-play partner metadata required for each candidate.
         super().__init__(
             objective_sense="max",
             network=ConvLSTMPolicy,
@@ -69,9 +116,7 @@ class ConvLSTMProblem(NEProblem):
             network_eval_func=self.evaluate_network,
             initial_bounds=(-0.1, 0.1),
             eval_data_length=max(0, len(self.diversity_evaluator.metrics)),
-            num_actors=num_actors,
-            num_gpus_per_actor=num_gpus_per_actor,
-            # device=self.policy_device,
+            num_actors=0,
             device=device,
         )
 
@@ -79,49 +124,268 @@ class ConvLSTMProblem(NEProblem):
         if self.is_main:
             return self.device
 
-        if self.use_gpu_for_actors:
-            return self.aux_device
-
         return torch.device("cpu")
 
     @staticmethod
     def aggregate_scores(scores):
-        """Average metric scores across opponents while preserving metric order."""
+        """Average metric and fitness scores across maps in metric order."""
         values = np.asarray(scores, dtype=np.float32)
         if values.ndim != 2 or values.shape[0] < 1:
-            raise ValueError("scores must have shape (opponents, metrics)")
+            raise ValueError("scores must have shape (maps, metrics)")
         return values.mean(axis=0)
 
-    def evaluate_network(self, network):
-        scores = []
+    def initial_candidate_buckets(self, population_size):
+        """Return balanced, contiguous opponent assignments for a new population."""
+        if population_size < len(self.opponents):
+            raise ValueError(
+                "population_size must be at least the number of opponents"
+            )
+        return [
+            self._opponent_bucket(slot, population_size)
+            for slot in range(population_size)
+        ]
 
+    def evaluate_population(self, population, candidate_buckets=None):
+        """Evaluate candidates on their assigned opponent bucket across all maps."""
+        if self.population_size is None:
+            self.population_size = len(population)
+        if self.population_size < len(self.opponents):
+            raise ValueError(
+                "population_size must be at least the number of opponents"
+            )
+
+        if candidate_buckets is None:
+            if len(population) != self.population_size:
+                raise ValueError(
+                    "candidate_buckets are required when evaluating a partial population"
+                )
+            candidate_buckets = self.initial_candidate_buckets(len(population))
+        else:
+            candidate_buckets = [int(bucket) for bucket in candidate_buckets]
+        if len(candidate_buckets) != len(population):
+            raise ValueError("candidate_buckets must match the population batch size")
+        if any(
+            bucket < 0 or bucket >= len(self.opponents)
+            for bucket in candidate_buckets
+        ):
+            raise ValueError("candidate bucket is outside the configured opponents")
+
+        values = population.values.detach().cpu()
+        map_scores = [
+            [None for _ in self.map_paths]
+            for _ in range(len(population))
+        ]
+        partner_indices = [
+            self._sample_self_play_partner(index, len(population))
+            if self.opponents[bucket] is SELF_PLAY_OPPONENT
+            else None
+            for index, bucket in enumerate(candidate_buckets)
+        ]
+
+        if self.evaluation_num_actors:
+            results = self._evaluate_population_parallel(
+                values,
+                candidate_buckets,
+                partner_indices,
+            )
+            for candidate_index, map_index, scores in results:
+                map_scores[candidate_index][map_index] = scores
+        else:
+            for candidate_index, bucket in enumerate(candidate_buckets):
+                partner_index = partner_indices[candidate_index]
+                candidate_policy = deepcopy(
+                    self.parameterize_net(values[candidate_index])
+                )
+                partner_policy = (
+                    deepcopy(self.parameterize_net(values[partner_index]))
+                    if partner_index is not None
+                    else None
+                )
+                for map_index, game in enumerate(self.games):
+                    map_scores[candidate_index][map_index] = (
+                        self._evaluate_candidate_map(
+                            game,
+                            candidate_policy,
+                            partner_policy,
+                            bucket,
+                        )
+                    )
+
+        evaluations = []
+        for candidate_scores in map_scores:
+            if any(scores is None for scores in candidate_scores):
+                raise RuntimeError("candidate evaluation did not return every map score")
+            score = self.aggregate_scores(candidate_scores)
+            evaluations.append([score[-1], *score[:-1]])
+        population.set_evals(
+            torch.as_tensor(
+                evaluations,
+                dtype=torch.float32,
+                device=population.values.device,
+            )
+        )
+
+    def evaluate(self, population):
+        """Evaluate a batch using the same population bucket assignment as training."""
+        self.evaluate_population(population)
+
+    def evaluate_network(self, _network):
+        raise RuntimeError(
+            "Evaluate candidates through evaluate_population so their opponent "
+            f"bucket and self-play partner are explicit (received {type(_network).__name__})"
+        )
+
+    def _opponent_bucket(self, candidate_slot, population_size=None):
+        population_size = population_size or self.population_size
+        if population_size is None or not 0 <= candidate_slot < population_size:
+            raise ValueError("candidate slot is outside the configured population")
+        return min(
+            candidate_slot * len(self.opponents) // population_size,
+            len(self.opponents) - 1,
+        )
+
+    @staticmethod
+    def _sample_self_play_partner(candidate_index, population_size):
+        if population_size < 2:
+            raise ValueError("self-play requires at least two candidates")
+        partner_index = int(torch.randint(population_size - 1, ()).item())
+        if partner_index >= candidate_index:
+            partner_index += 1
+        return partner_index
+
+    def _evaluate_candidate_map(
+        self,
+        game,
+        candidate_policy,
+        partner_policy,
+        bucket_index,
+    ):
         evaluation_device = self._get_evaluation_device()
+        game.p0 = ConvLSTMAgent(
+            policy=deepcopy(candidate_policy),
+            device=evaluation_device,
+        )
+        opponent = self.opponents[bucket_index]
+        if opponent is SELF_PLAY_OPPONENT:
+            if partner_policy is None:
+                raise ValueError("self-play candidates require a partner policy")
+            game.p1 = ConvLSTMAgent(
+                policy=deepcopy(partner_policy),
+                device=evaluation_device,
+            )
+        else:
+            game.p1 = opponent
 
-        self.game.p0 = ConvLSTMAgent(policy=network, device=evaluation_device)
-        for opponent in self.opponents:
-            self.game.p1 = opponent
-            # Record the game and calculate fitness.
-            trajectories = self.diversity_evaluator.record_game(self.game)
-
-            # Calculate diversity metrics using the existing trajectories.
-            diversity_scores = np.array([
+        trajectories = self.diversity_evaluator.record_game(game)
+        diversity_scores = np.asarray(
+            [
                 metric.score_games([trajectories[0]])
                 for metric in self.diversity_evaluator.metrics
-            ], dtype=np.float32)
-
-            # Calculate the fitness of the agent against the current opponent.
-            fitness = self.fitness_evaluator((1.0 - self.outcome_weight), self.outcome_weight, trajectories)
-            scores.append(np.append(diversity_scores, fitness))
-
-        score = self.aggregate_scores(scores)
-        fitness = score[-1]
-        behavior_descriptor = score[:-1]
-
-        eval_result = torch.tensor(
-            [fitness, *behavior_descriptor],
-            dtype=torch.float32,
+            ],
+            dtype=np.float32,
         )
-        return eval_result
+        CandidateEvaluationWorker._bind_evaluator_game(
+            self.fitness_evaluator,
+            game,
+        )
+        fitness = self.fitness_evaluator(
+            1.0 - self.outcome_weight,
+            self.outcome_weight,
+            trajectories,
+        )
+        return np.append(diversity_scores, fitness)
+
+    def _evaluate_population_parallel(
+        self,
+        values,
+        candidate_buckets,
+        partner_indices,
+    ):
+        import ray
+
+        if self._ray_workers is None:
+            if not ray.is_initialized():
+                ray.init(include_dashboard=False, log_to_driver=False)
+                self._owns_ray = True
+            available_cpus = int(ray.cluster_resources().get("CPU", 0))
+            if self.evaluation_num_actors > available_cpus:
+                raise ValueError(
+                    f"requested {self.evaluation_num_actors} actors but Ray has "
+                    f"{available_cpus} CPU resources"
+                )
+            worker_config = {
+                "map_paths": self.map_paths,
+                "game_config": self.game.config,
+                "opponents": [
+                    None if opponent is SELF_PLAY_OPPONENT else opponent
+                    for opponent in self.opponents
+                ],
+                "diversity_evaluator": self.diversity_evaluator,
+                "fitness_evaluator": self.fitness_evaluator,
+                "outcome_weight": self.outcome_weight,
+                "device": self.device,
+            }
+            remote_worker = ray.remote(CandidateEvaluationWorker)
+            worker_options = {"num_cpus": 1}
+            if self.evaluation_num_gpus_per_actor is not None:
+                available_gpus = ray.cluster_resources().get("GPU", 0.0)
+                required_gpus = (
+                    float(self.evaluation_num_gpus_per_actor)
+                    * self.evaluation_num_actors
+                )
+                if required_gpus > available_gpus:
+                    raise ValueError(
+                        f"requested {required_gpus:g} GPU resources but Ray has "
+                        f"{available_gpus:g}"
+                    )
+                worker_options["num_gpus"] = float(
+                    self.evaluation_num_gpus_per_actor
+                )
+            self._ray_workers = [
+                remote_worker.options(**worker_options).remote(**worker_config)
+                for _ in range(self.evaluation_num_actors)
+            ]
+            self._ray = ray
+
+        jobs = []
+        job_index = 0
+        for candidate_index, bucket_index in enumerate(candidate_buckets):
+            partner_index = partner_indices[candidate_index]
+            partner_values = (
+                values[partner_index] if partner_index is not None else None
+            )
+            for map_index in range(len(self.map_paths)):
+                worker = self._ray_workers[job_index % len(self._ray_workers)]
+                jobs.append(
+                    (
+                        candidate_index,
+                        map_index,
+                        worker.evaluate.remote(
+                            values[candidate_index],
+                            partner_values,
+                            map_index,
+                            bucket_index,
+                        ),
+                    )
+                )
+                job_index += 1
+
+        completed_scores = self._ray.get([result for _, _, result in jobs])
+        return [
+            (candidate_index, map_index, score)
+            for (candidate_index, map_index, _), score
+            in zip(jobs, completed_scores)
+        ]
+
+    def close_evaluation_workers(self):
+        """Release Ray actors created for parallel candidate evaluation."""
+        if self._ray_workers is not None:
+            for worker in self._ray_workers:
+                self._ray.kill(worker)
+            self._ray_workers = None
+        if self._owns_ray:
+            self._ray.shutdown()
+            self._owns_ray = False
 
     ### NOTE: Commented out newer version of the above, allows factoringing a target win rate, but it double dips. Leaving it so I can decide later if I want to use it.
     # def evaluate_network(self, network):

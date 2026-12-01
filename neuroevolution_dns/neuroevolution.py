@@ -40,6 +40,7 @@ class DominatedNoveltySearch(
         popsize=10,
         k=5,
         q=1,
+        opponent_mode="persistent",
         **kwargs,
     ):
         if popsize < 1:
@@ -48,6 +49,10 @@ class DominatedNoveltySearch(
             raise ValueError("k must be positive")
         if q < 1:
             raise ValueError("q must be positive")
+        if opponent_mode not in ("persistent", "reshuffled", "mixed"):
+            raise ValueError(
+                "opponent_mode must be 'persistent', 'reshuffled', or 'mixed'"
+            )
 
         SearchAlgorithm.__init__(self, problem, **kwargs)
         SinglePopulationAlgorithmMixin.__init__(self)
@@ -55,34 +60,108 @@ class DominatedNoveltySearch(
         self.popsize = int(popsize)
         self.k = int(k)
         self.q = int(q)
+        self.opponent_mode = opponent_mode
         self._operators = list(operators)
         if not self._operators:
             raise ValueError("operators must contain at least one reproduction operator")
         self._population = problem.generate_batch(self.popsize)
+        bucket_initializer = getattr(problem, "initial_candidate_buckets", None)
+        self._population_buckets = (
+            bucket_initializer(self.popsize)
+            if bucket_initializer is not None
+            else None
+        )
+        self._target_bucket_counts = self._count_buckets(self._population_buckets)
 
     @property
     def population(self):
         return self._population
 
+    @property
+    def population_buckets(self):
+        return (
+            list(self._population_buckets)
+            if self._population_buckets is not None
+            else None
+        )
+
+    def set_population_buckets(self, buckets):
+        if self._population_buckets is None:
+            raise ValueError("this searcher does not use opponent buckets")
+        buckets = [int(bucket) for bucket in buckets]
+        if len(buckets) != self.popsize:
+            raise ValueError("population bucket count must match popsize")
+        if not set(buckets).issubset(self._target_bucket_counts):
+            raise ValueError("population contains an unknown opponent bucket")
+        if (
+            getattr(self, "opponent_mode", "persistent") == "persistent"
+            and self._count_buckets(buckets) != self._target_bucket_counts
+        ):
+            raise ValueError("population buckets do not match configured bucket sizes")
+        self._population_buckets = buckets
+
+    @staticmethod
+    def _count_buckets(buckets):
+        if buckets is None:
+            return None
+        return {
+            bucket: buckets.count(bucket)
+            for bucket in sorted(set(buckets))
+        }
+
     def _eval_and_score(
         self,
         population: SolutionBatch,
+        candidate_buckets=None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Evaluate the population and return the fitness and descriptors for each candidate."""
-        # TODO: Consider removing this redundant function.
-
-        self.problem.evaluate(population)
+        population_evaluator = getattr(
+            self.problem,
+            "evaluate_population",
+            None,
+        )
+        if population_evaluator is None:
+            self.problem.evaluate(population)
+        else:
+            population_evaluator(
+                population,
+                candidate_buckets=candidate_buckets,
+            )
         evaluations = population.evals.as_subclass(torch.Tensor)
         fitness = evaluations[:, 0]
         descriptors = evaluations[:, 1:]
-        
-        return fitness, descriptors  # self._compute_dominated_novelty(fitness, descriptors)
+
+        return fitness, descriptors
 
     def _step(self):
-        cur_fit, cur_desc = self._eval_and_score(self._population)
-        current_scores = self._compute_dominated_novelty(cur_fit, cur_desc)
-        parent_indices = self._select_reproduction_parents(current_scores)
+        if (
+            self._population_buckets is not None
+            and getattr(self, "opponent_mode", "persistent")
+            in ("reshuffled", "mixed")
+        ):
+            self._population_buckets = self._shuffled_bucket_assignments(
+                self.popsize
+            )
+
+        cur_fit, cur_desc = self._eval_and_score(
+            self._population,
+            candidate_buckets=self._population_buckets,
+        )
+        current_scores = self.compute_selection_scores(
+            cur_fit,
+            cur_desc,
+            self._population_buckets,
+        )
+        parent_indices = self._select_reproduction_parents(
+            current_scores,
+            self._population_buckets,
+        )
         parents = self._population[parent_indices]
+        parent_buckets = (
+            [self._population_buckets[index] for index in parent_indices.tolist()]
+            if self._population_buckets is not None
+            else None
+        )
 
         children = parents
         for operator in self._operators:
@@ -90,27 +169,272 @@ class DominatedNoveltySearch(
             if result is not None:
                 children = result
 
-        child_fit, child_desc = self._eval_and_score(children)
+        if getattr(self, "opponent_mode", "persistent") in (
+            "reshuffled",
+            "mixed",
+        ):
+            child_buckets = self._shuffled_bucket_assignments(len(children))
+        else:
+            child_buckets = self._assign_child_buckets(
+                parent_buckets,
+                len(children),
+            )
+        child_fit, child_desc = self._eval_and_score(
+            children,
+            candidate_buckets=child_buckets,
+        )
         extended_pop = SolutionBatch.cat([self._population, children])
         extended_fit = torch.cat([cur_fit, child_fit])
         extended_desc = torch.cat([cur_desc, child_desc])
-        dominated_novelty = self._compute_dominated_novelty(extended_fit, extended_desc)
-        selected_indices = self._select_survivors(
+        extended_buckets = (
+            self._population_buckets + child_buckets
+            if self._population_buckets is not None
+            else None
+        )
+        dominated_novelty = self.compute_selection_scores(
+            extended_fit,
+            extended_desc,
+            extended_buckets,
+        )
+        selected_indices = self.select_population(
             dominated_novelty,
+            extended_buckets,
             count=self.popsize,
         )
         self._population = extended_pop[selected_indices]
+        if extended_buckets is not None:
+            self._population_buckets = [
+                extended_buckets[index]
+                for index in selected_indices.tolist()
+            ]
+
+    def _shuffled_bucket_assignments(self, count):
+        if not self._target_bucket_counts:
+            return None
+        bucket_ids = sorted(self._target_bucket_counts)
+        bucket_order = torch.randperm(len(bucket_ids)).tolist()
+        shuffled_bucket_ids = [bucket_ids[index] for index in bucket_order]
+        buckets = [
+            shuffled_bucket_ids[index % len(shuffled_bucket_ids)]
+            for index in range(count)
+        ]
+        assignment_order = torch.randperm(count).tolist()
+        return [buckets[index] for index in assignment_order]
+
+    def compute_selection_scores(
+        self,
+        fitness: torch.Tensor,
+        descriptors: torch.Tensor,
+        candidate_buckets=None,
+    ) -> torch.Tensor:
+        """Score novelty globally or within opponent groups, per the selected mode."""
+        if (
+            getattr(self, "opponent_mode", "persistent") == "mixed"
+            or candidate_buckets is None
+        ):
+            return self._compute_dominated_novelty(fitness, descriptors)
+        return self._compute_bucketed_novelty(
+            fitness,
+            descriptors,
+            candidate_buckets,
+        )
+
+    def select_population(
+        self,
+        scores: torch.Tensor,
+        candidate_buckets=None,
+        count=None,
+    ) -> torch.Tensor:
+        """Select survivors globally or with fixed opponent-group quotas."""
+        if (
+            getattr(self, "opponent_mode", "persistent") == "mixed"
+            or candidate_buckets is None
+        ):
+            return self._select_survivors(scores, count=count)
+        return self._select_bucketed_survivors(
+            scores,
+            candidate_buckets,
+            count=count,
+        )
 
     def _select_reproduction_parents(
         self,
         dominated_novelty: torch.Tensor,
+        candidate_buckets=None,
     ) -> torch.Tensor:
-        """Select the highest-scoring half of the population for reproduction."""
+        """Select reproduction parents while retaining representation per opponent."""
         parent_count = max(1, (self.popsize + 1) // 2)
         if self._has_crossover_operator:
             parent_count = max(2, parent_count)
         parent_count = min(parent_count, dominated_novelty.numel())
+        if (
+            candidate_buckets is not None
+            and getattr(self, "opponent_mode", "persistent") != "mixed"
+        ):
+            active_buckets = sorted(set(candidate_buckets))
+            parent_count = min(
+                self.popsize,
+                max(parent_count, len(active_buckets)),
+            )
+            quotas = self._allocate_bucket_quotas(
+                self._target_bucket_counts,
+                parent_count,
+                minimum_one=True,
+            )
+            selected = []
+            for bucket, quota in quotas.items():
+                if quota == 0:
+                    continue
+                indices = [
+                    index
+                    for index, value in enumerate(candidate_buckets)
+                    if value == bucket
+                ]
+                local_scores = dominated_novelty[indices]
+                local_order = torch.topk(
+                    local_scores,
+                    min(quota, len(indices)),
+                    largest=True,
+                    sorted=True,
+                ).indices.tolist()
+                selected.extend(indices[index] for index in local_order)
+            return torch.tensor(
+                selected,
+                dtype=torch.long,
+                device=dominated_novelty.device,
+            )
         return self._select_survivors(dominated_novelty, count=parent_count)
+
+    def _compute_bucketed_novelty(self, fitness, descriptors, candidate_buckets):
+        if candidate_buckets is None:
+            return self._compute_dominated_novelty(fitness, descriptors)
+        if len(candidate_buckets) != len(fitness):
+            raise ValueError("candidate buckets must match evaluation count")
+        scores = torch.empty_like(fitness)
+        for bucket in sorted(set(candidate_buckets)):
+            indices = [
+                index
+                for index, value in enumerate(candidate_buckets)
+                if value == bucket
+            ]
+            index_tensor = torch.tensor(
+                indices,
+                dtype=torch.long,
+                device=fitness.device,
+            )
+            scores[index_tensor] = self._compute_dominated_novelty(
+                fitness[index_tensor],
+                descriptors[index_tensor],
+            )
+        return scores
+
+    def _assign_child_buckets(self, parent_buckets, child_count):
+        if parent_buckets is None:
+            return None
+        if not parent_buckets:
+            raise ValueError("cannot assign child buckets without parents")
+        if self._has_crossover_operator:
+            # EvoTorch does not expose crossover lineage, so sample the evaluation
+            # bucket from the selected parents' bucket distribution.
+            choices = torch.randint(len(parent_buckets), (child_count,)).tolist()
+            return [parent_buckets[index] for index in choices]
+        return [
+            parent_buckets[index % len(parent_buckets)]
+            for index in range(child_count)
+        ]
+
+    @staticmethod
+    def _allocate_bucket_quotas(bucket_counts, count, minimum_one=False):
+        if not bucket_counts or count < 0:
+            raise ValueError("bucket counts and a non-negative selection count are required")
+        if count > sum(bucket_counts.values()):
+            raise ValueError("selection count cannot exceed the population size")
+        quotas = {bucket: 0 for bucket in bucket_counts}
+        if minimum_one:
+            if count < len(bucket_counts):
+                raise ValueError("selection count must include every opponent bucket")
+            quotas.update({bucket: 1 for bucket in bucket_counts})
+            while sum(quotas.values()) < count:
+                available = [
+                    bucket
+                    for bucket, size in bucket_counts.items()
+                    if quotas[bucket] < size
+                ]
+                if not available:
+                    raise ValueError("cannot allocate requested bucket quotas")
+                bucket = max(
+                    available,
+                    key=lambda value: (
+                        bucket_counts[value] - quotas[value],
+                        -value,
+                    ),
+                )
+                quotas[bucket] += 1
+            return quotas
+
+        total = sum(bucket_counts.values())
+        exact = {
+            bucket: count * size / total
+            for bucket, size in bucket_counts.items()
+        }
+        for bucket in quotas:
+            quotas[bucket] = int(exact[bucket])
+        remaining = count - sum(quotas.values())
+        remainder_order = sorted(
+            bucket_counts,
+            key=lambda bucket: (
+                exact[bucket] - quotas[bucket],
+                bucket_counts[bucket],
+                -bucket,
+            ),
+            reverse=True,
+        )
+        for index in range(remaining):
+            quotas[remainder_order[index]] += 1
+        return quotas
+
+    def _select_bucketed_survivors(
+        self,
+        scores,
+        candidate_buckets,
+        count=None,
+    ):
+        if candidate_buckets is None:
+            return self._select_survivors(scores, count=count)
+        count = self.popsize if count is None else int(count)
+        if count < 1 or count > len(scores):
+            raise ValueError("count must be between 1 and the number of candidates")
+        quotas = self._allocate_bucket_quotas(
+            self._target_bucket_counts,
+            count,
+        )
+        selected = []
+        for bucket, quota in quotas.items():
+            if quota == 0:
+                continue
+            indices = [
+                index
+                for index, value in enumerate(candidate_buckets)
+                if value == bucket
+            ]
+            if len(indices) < quota:
+                raise ValueError(
+                    f"not enough candidates in opponent bucket {bucket} "
+                    f"to select {quota} survivors"
+                )
+            index_tensor = torch.tensor(
+                indices,
+                dtype=torch.long,
+                device=scores.device,
+            )
+            local_order = torch.topk(
+                scores[index_tensor],
+                quota,
+                largest=True,
+                sorted=True,
+            ).indices.tolist()
+            selected.extend(indices[index] for index in local_order)
+        return torch.tensor(selected, dtype=torch.long, device=scores.device)
 
     @property
     def _has_crossover_operator(self) -> bool:
