@@ -7,6 +7,7 @@ import torch
 
 from neuroevolution_dns.checkpoint import (
     load_best,
+    save_generation_checkpoint,
     save_quality_diverse_checkpoint,
     save_training_checkpoint,
 )
@@ -62,6 +63,43 @@ class CheckpointTests(unittest.TestCase):
         )
         self.assertEqual(checkpoint["generation"], 3)
         self.assertEqual(checkpoint["population_buckets"], [0])
+        self.assertIn("torch_rng_state", checkpoint)
+
+    def test_generation_archive_keeps_a_resumable_checkpoint_per_generation(self):
+        class Population:
+            values = torch.tensor([[1.0, 2.0]])
+            evals = torch.tensor([[0.5, 0.25]])
+
+            def __len__(self):
+                return len(self.values)
+
+            def argbest(self):
+                return 0
+
+        class Searcher:
+            population = Population()
+            population_buckets = None
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = save_generation_checkpoint(
+                directory,
+                Searcher(),
+                generation=7,
+                map_path="maps/test.xml",
+                max_steps=100,
+                opponents=["lightRushAI"],
+                training_config={"fitness_evaluator": "equal_challenge"},
+                map_paths=["maps/test.xml"],
+            )
+            checkpoint = load_best(path)
+
+        self.assertEqual(path.name, "generation_0007.pt")
+        self.assertEqual(checkpoint["generation"], 7)
+        self.assertEqual(
+            checkpoint["training_config"]["fitness_evaluator"],
+            "equal_challenge",
+        )
+        self.assertEqual(tuple(checkpoint["population_values"].shape), (1, 2))
         self.assertIn("torch_rng_state", checkpoint)
 
     def test_quality_subset_persists_policy_width(self):

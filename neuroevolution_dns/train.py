@@ -6,8 +6,12 @@ Run this module from the repository root:
 
 By default, the population is divided into balanced opponent buckets, and
 survivors keep their bucket across generations. ``--opponent-mode`` also
-supports reshuffling balanced matchups each generation or global DNS selection.
-Each candidate plays its assigned opponent once on every configured map. The
+supports reshuffling balanced matchups, global selection, or evaluating every
+candidate against every opponent. Bucketed candidates play their assigned
+opponent once on every configured map; all-opponent mode evaluates every
+opponent/map pair. During a generation, the terminal reports game-count
+progress and an ETA separately for current-population and offspring evaluation.
+The
 default opponent set is
 ``lightRushAI POHeavyRush PORangedRush POWorkerRush coacAI self_play``.
 Self-play samples a different policy from the current batch.
@@ -28,6 +32,7 @@ Common workflows:
     python -m neuroevolution_dns.train \
         --checkpoint runs/dns.pt \
         --checkpoint-every 5 \
+        --archive-generations runs/dns/generations \
         --log-file runs/dns.jsonl
 
     # Resume with the same population, architecture, opponents, and settings.
@@ -65,6 +70,7 @@ from evotorch.operators import GaussianMutation, SimulatedBinaryCrossOver
 from game import Game, GameConfig
 from neuroevolution_dns.checkpoint import (
     load_best,
+    save_generation_checkpoint,
     save_quality_diverse_checkpoint,
     save_training_checkpoint,
 )
@@ -75,6 +81,7 @@ from neuroevolution_dns.neuroevolution import DominatedNoveltySearch
 from neuroevolution_dns.fitness_evaluator import (
     EqualProgressRatio,
     FitnessEvaluator,
+    ProductionOutcomeFitness,
     WinOrMaximalDominance,
     MeanForceRatio,
     EqualChallengeRatio,
@@ -118,6 +125,8 @@ def resolve_fitness_evaluator(name, game: Game) -> FitnessEvaluator:
         return EqualProgressRatio(game, agent_player_num=0)
     elif name == "progressive_mean_force":
         return ProgressiveMeanForceRatio(game, agent_player_num=0)
+    elif name == "production_outcome":
+        return ProductionOutcomeFitness(game, agent_player_num=0)
     else:
         raise ValueError(f"Unknown fitness evaluator: {name}")
 
@@ -231,7 +240,8 @@ def opponent_fitness_summary(searcher, opponent_names):
     fitness = searcher.population.evals[:, 0]
     buckets = searcher.population_buckets
     if buckets is None:
-        raise ValueError("opponent fitness summaries require population bucket IDs")
+        problem = searcher.problem
+        return problem.summarize_generation_fitness(opponent_names)
 
     summary = {}
     for bucket_index, name in enumerate(opponent_names):
@@ -291,13 +301,13 @@ def main():
     )
     parser.add_argument(
         "--opponent-mode",
-        choices=("persistent", "reshuffled", "mixed"),
+        choices=("persistent", "reshuffled", "mixed", "all"),
         default="persistent",
         help=(
             "persistent keeps opponent-specific niches; reshuffled randomizes "
             "balanced assignments each generation but selects within opponents; "
-            "mixed randomizes assignments and uses global DNS selection, comparing "
-            "raw fitness across opponents of potentially different difficulty"
+            "mixed randomizes assignments and uses global DNS selection; all "
+            "evaluates every candidate against every opponent and averages fitness"
         ),
     )
     parser.add_argument(
@@ -321,7 +331,10 @@ def main():
         "--outcome-weight",
         type=float,
         default=0.5,
-        help="Weight given to the outcome of a game for fitness. (0.0-1.0).",
+        help=(
+            "Weight given to game outcome for weighted fitness evaluators "
+            "(0.0-1.0); ignored by production_outcome."
+        ),
     )
     parser.add_argument(
         "--fitness-evaluator",
@@ -332,11 +345,22 @@ def main():
             "win_or_maximal_dominance",
             "equal_progress",
             "progressive_mean_force",
+            "production_outcome",
         ),
         default="win_or_maximal_dominance",
-        help="Fitness evaluator used to score individual games.",
+        help=(
+            "Fitness evaluator used to score individual games; "
+            "production_outcome uses fixed win/draw/loss and production rewards."
+        ),
     )
     parser.add_argument("--checkpoint-every", type=int, default=1)
+    parser.add_argument(
+        "--archive-generations",
+        help=(
+            "Directory for a full resumable checkpoint of every generation, "
+            "so earlier populations remain available for later comparison."
+        ),
+    )
     parser.add_argument("--log-every", type=int, default=1)
     parser.add_argument("--log-file", help="Append generation records as JSON Lines.")
     parser.add_argument("--profile", help="Write a cProfile report to this path.")
@@ -468,7 +492,7 @@ def main():
     opponent_names = [args.single_opponent] if args.single_opponent else args.opponents
     if len(set(opponent_names)) != len(opponent_names):
         parser.error("--opponents must not contain duplicates")
-    if args.popsize < len(opponent_names):
+    if args.opponent_mode != "all" and args.popsize < len(opponent_names):
         parser.error("--popsize must be at least the number of opponent buckets")
     if "self_play" in opponent_names and args.popsize < 2:
         parser.error("self_play requires --popsize of at least 2")
@@ -494,6 +518,8 @@ def main():
         map_paths=map_paths,
         population_size=args.popsize,
         hidden_dim=args.hidden_dim,
+        opponent_names=opponent_names,
+        opponent_mode=args.opponent_mode,
         game=game,
     )
     searcher = make_searcher(
@@ -637,29 +663,38 @@ def main():
                 **diversity,
             }
             final_generation = generation == first_generation + args.generations - 1
+            checkpoint_settings = {
+                "searcher": searcher,
+                "generation": generation,
+                "map_path": map_paths[0],
+                "max_steps": args.max_steps,
+                "crossover": args.crossover,
+                "opponents": opponent_names,
+                "map_paths": map_paths,
+                "training_config": {
+                    "k": args.k,
+                    "q": args.q,
+                    "fitness_evaluator": args.fitness_evaluator,
+                    "outcome_weight": args.outcome_weight,
+                    "device": args.device,
+                    "num_actors": args.num_actors,
+                    "num_gpus_per_actor": args.num_gpus_per_actor,
+                    "map_paths": map_paths,
+                    "opponent_mode": args.opponent_mode,
+                    "hidden_dim": args.hidden_dim,
+                },
+            }
             if generation % args.checkpoint_every == 0 or final_generation:
                 save_training_checkpoint(
                     args.checkpoint,
-                    searcher,
-                    generation,
-                    map_paths[0],
-                    args.max_steps,
-                    args.crossover,
-                    opponent_names,
-                    map_paths=map_paths,
-                    training_config={
-                        "k": args.k,
-                        "q": args.q,
-                        "fitness_evaluator": args.fitness_evaluator,
-                        "outcome_weight": args.outcome_weight,
-                        "device": args.device,
-                        "num_actors": args.num_actors,
-                        "num_gpus_per_actor": args.num_gpus_per_actor,
-                        "map_paths": map_paths,
-                        "opponent_mode": args.opponent_mode,
-                        "hidden_dim": args.hidden_dim,
-                    },
+                    **checkpoint_settings,
                 )
+            if args.archive_generations:
+                archived_path = save_generation_checkpoint(
+                    args.archive_generations,
+                    **checkpoint_settings,
+                )
+                print(f"saved_generation_checkpoint={archived_path}")
             if generation % args.log_every == 0 or final_generation:
                 write_log(args.log_file, record)
                 print(
@@ -696,7 +731,7 @@ def main():
                         f"all={outcome['wins']}-{outcome['draws']}-"
                         f"{outcome['losses']} ({outcome['matches']} matches, "
                         f"{outcome['evaluated_candidates']} candidates); "
-                        f"survivor fitness best/mean/worst={survivor_fitness}"
+                        f"fitness best/mean/worst={survivor_fitness}"
                     )
 
     try:

@@ -11,6 +11,11 @@ matchups every generation while keeping selection opponent-specific.
 opponent difficulties differ, this can favor candidates evaluated against easier
 opponents. A custom opponent list can be supplied with:
 
+``--opponent-mode all`` evaluates every candidate against every configured
+opponent on every map and averages the per-opponent fitness before global DNS
+selection. This is the closest training mode to an all-opponents evaluation
+loop, while retaining the existing DNS algorithm.
+
     python -m neuroevolution_dns.train \
         --opponents lightRushAI POHeavyRush coacAI self_play
 
@@ -29,6 +34,8 @@ Useful training options include:
         count and retry unfinished work; use 0 for serial execution.
     --checkpoint PATH
         Save a resumable training checkpoint.
+    --archive-generations DIRECTORY
+        Save each generation's full population as a separate resumable checkpoint.
     --log-file PATH
         Append generation summaries, including per-opponent W/D/L totals, as JSON Lines.
     --resume
@@ -46,7 +53,9 @@ Useful training options include:
     --comparison-videos DIRECTORY
         Save candidate/opponent/map comparisons as individual GIF files named
         candidate_<population-index>_<opponent>_<map-name>.gif. Open the GIF
-        files individually in an image viewer.
+        files individually in an image viewer. With --archive-generations, use
+        --resume --generations 0 and an archived checkpoint to inspect an earlier
+        generation.
     --skip-comparison-videos
         Run final comparisons and save JSON without capturing GIFs.
 
@@ -80,6 +89,7 @@ The most commonly used classes are exported here for convenient imports:
         ConvLSTMPolicy,
         ConvLSTMProblem,
         DominatedNoveltySearch,
+        ProductionOutcomeFitness,
     )
 """
 
@@ -88,6 +98,7 @@ from neuroevolution_dns.convlstm_policy import ConvLSTMPolicy
 from neuroevolution_dns.convlstm_problem import ConvLSTMProblem
 from neuroevolution_dns.neuroevolution import DominatedNoveltySearch
 from neuroevolution_dns.fitness_evaluator import FitnessEvaluator
+from neuroevolution_dns.fitness_evaluator import ProductionOutcomeFitness
 
 __all__ = [
     "ConvLSTMAgent",
@@ -95,4 +106,5 @@ __all__ = [
     "ConvLSTMProblem",
     "DominatedNoveltySearch",
     "FitnessEvaluator",
+    "ProductionOutcomeFitness",
 ]

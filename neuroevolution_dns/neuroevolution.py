@@ -10,7 +10,10 @@ from evotorch.neuroevolution import NEProblem
 
 from neuroevolution_dns.convlstm_agent import ConvLSTMAgent
 from neuroevolution_dns.convlstm_policy import ConvLSTMPolicy
-from neuroevolution_dns.convlstm_problem import ConvLSTMProblem
+from neuroevolution_dns.convlstm_problem import (
+    ConvLSTMProblem,
+    SELF_PLAY_OPPONENT,
+)
 
 
 class DominatedNoveltySearch(
@@ -49,9 +52,9 @@ class DominatedNoveltySearch(
             raise ValueError("k must be positive")
         if q < 1:
             raise ValueError("q must be positive")
-        if opponent_mode not in ("persistent", "reshuffled", "mixed"):
+        if opponent_mode not in ("persistent", "reshuffled", "mixed", "all"):
             raise ValueError(
-                "opponent_mode must be 'persistent', 'reshuffled', or 'mixed'"
+                "opponent_mode must be 'persistent', 'reshuffled', 'mixed', or 'all'"
             )
 
         SearchAlgorithm.__init__(self, problem, **kwargs)
@@ -265,6 +268,15 @@ class DominatedNoveltySearch(
         """Select reproduction parents while retaining representation per opponent."""
         parent_count = max(1, (self.popsize + 1) // 2)
         if self._has_crossover_operator:
+            parent_count = max(2, parent_count)
+        problem = getattr(self, "_problem", None)
+        if (
+            self.popsize > 1
+            and any(
+                opponent is SELF_PLAY_OPPONENT
+                for opponent in getattr(problem, "opponents", ())
+            )
+        ):
             parent_count = max(2, parent_count)
         parent_count = min(parent_count, dominated_novelty.numel())
         if (

@@ -7,6 +7,7 @@ from torch.nn.utils import vector_to_parameters
 from game import Game
 from neuroevolution_dns.convlstm_agent import ConvLSTMAgent
 from neuroevolution_dns.convlstm_policy import ConvLSTMPolicy
+from neuroevolution_dns.fitness_evaluator import evaluate_fitness
 
 
 def game_outcome_code(trajectories, agent_player_num=0):
@@ -44,6 +45,7 @@ class CandidateEvaluationWorker:
         outcome_weight,
         device,
         hidden_dim=16,
+        opponent_names=None,
     ):
         torch.set_num_threads(1)
         self.map_paths = tuple(map_paths)
@@ -53,6 +55,16 @@ class CandidateEvaluationWorker:
         self.outcome_weight = outcome_weight
         self.device = torch.device(device)
         self.hidden_dim = int(hidden_dim)
+        self.opponent_names = tuple(
+            opponent_names
+            if opponent_names is not None
+            else (
+                getattr(opponent, "__name__", type(opponent).__name__)
+                for opponent in self.opponents
+            )
+        )
+        if len(self.opponent_names) != len(self.opponents):
+            raise ValueError("opponent_names must match the configured opponents")
         self.games = {
             (map_index, bucket_index): Game(
                 None,
@@ -91,10 +103,12 @@ class CandidateEvaluationWorker:
             for metric in self.diversity_evaluator.metrics
         ]
         self._bind_evaluator_game(self.fitness_evaluator, game)
-        fitness = self.fitness_evaluator(
+        fitness = evaluate_fitness(
+            self.fitness_evaluator,
             1.0 - self.outcome_weight,
             self.outcome_weight,
             trajectories,
+            opponent_name=self.opponent_names[bucket_index],
         )
         return np.asarray(
             [

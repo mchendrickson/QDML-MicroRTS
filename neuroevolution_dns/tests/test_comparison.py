@@ -9,11 +9,33 @@ import torch
 
 from neuroevolution_dns.comparison import (
     ComparisonEvaluationWorker,
+    _report_comparison_progress,
     compare_candidates,
 )
 
 
 class ComparisonTests(unittest.TestCase):
+    def test_comparison_progress_overwrites_one_terminal_line(self):
+        class TerminalBuffer(StringIO):
+            def isatty(self):
+                return True
+
+        output = TerminalBuffer()
+        with (
+            patch(
+                "neuroevolution_dns.comparison.time.monotonic",
+                side_effect=[1.0, 2.0, 4.0],
+            ),
+            redirect_stdout(output),
+        ):
+            _report_comparison_progress(1, 4, 0.0, False)
+            _report_comparison_progress(2, 4, 0.0, False)
+            _report_comparison_progress(4, 4, 0.0, False)
+
+        self.assertEqual(output.getvalue().count("\n"), 1)
+        self.assertEqual(output.getvalue().count("\r"), 3)
+        self.assertIn("\033[K", output.getvalue())
+
     def test_worker_keeps_separate_environments_for_bot_and_self_play(self):
         bot = object()
 

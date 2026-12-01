@@ -4,10 +4,19 @@ from dataclasses import dataclass
 import torch
 
 from agents.base import Agent
+from diversity.diversity_metrics import (
+    BARRACKS_PLANE,
+    WORKER_PLANE,
+    count_produced,
+    get_all_combat_units,
+    resources_generated,
+)
 from game import Game
 from recorder.trajectory import Trajectory
 
 # TODO: Normalize w_score and w_outcome so that they sum to 1.0
+
+BASE_PLANE = 15
 
 @dataclass(frozen=True)
 class Outcome:
@@ -67,6 +76,17 @@ class FitnessEvaluator(ABC):
         trajectories: list of Trajectory objects for both players
         """
         return w_score * self.scale_score(self.eval_score(trajectories)) + w_outcome * self.get_outcome(trajectories)
+
+    def evaluate_game(
+        self,
+        w_score,
+        w_outcome,
+        trajectories,
+        *,
+        opponent_name=None,
+    ):
+        """Evaluate a game with optional opponent context for specialized evaluators."""
+        return self(w_score, w_outcome, trajectories)
     
     def get_outcome(self, trajectories: list[Trajectory]) -> float:
         """Determine the outcome of the game for the agent."""
@@ -94,6 +114,87 @@ class FitnessEvaluator(ABC):
     def eval_score(self, trajectories: list[Trajectory]) -> float:
         """Evaluate the score based on the game state and trajectories."""
         raise NotImplementedError("Subclasses must implement the eval_score method.")
+
+
+def evaluate_fitness(
+    evaluator,
+    w_score,
+    w_outcome,
+    trajectories,
+    *,
+    opponent_name=None,
+):
+    """Evaluate built-in FitnessEvaluators with context while preserving callable adapters."""
+    if isinstance(evaluator, FitnessEvaluator):
+        return evaluator.evaluate_game(
+            w_score,
+            w_outcome,
+            trajectories,
+            opponent_name=opponent_name,
+        )
+    return evaluator(w_score, w_outcome, trajectories)
+
+
+class ProductionOutcomeFitness(FitnessEvaluator):
+    """Use fixed outcome rewards plus capped production; score/outcome weights are ignored."""
+
+    WIN_REWARD = 20.0
+    DRAW_REWARD = 10.0
+    LOSS_REWARD = 0.0
+    RESOURCE_REWARD = 0.1
+    WORKER_REWARD = 0.1
+    BUILDING_REWARD = 0.5
+    COMBAT_UNIT_REWARD = 4.0
+    COACAI_WIN_MULTIPLIER = 3.0
+    PRODUCTION_REWARD_LIMIT = 8.0
+
+    def eval_score(self, trajectories: list[Trajectory]) -> float:
+        """Return the production reward for the agent's trajectory."""
+        agent_trajectory = next(
+            trajectory
+            for trajectory in trajectories
+            if trajectory.player == self.agent_player_num
+        )
+        buildings = count_produced(
+            agent_trajectory,
+            BASE_PLANE,
+        ) + count_produced(agent_trajectory, BARRACKS_PLANE)
+        production_reward = (
+            self.RESOURCE_REWARD * resources_generated(agent_trajectory)
+            + self.WORKER_REWARD * count_produced(
+                agent_trajectory,
+                WORKER_PLANE,
+            )
+            + self.BUILDING_REWARD * buildings
+            + self.COMBAT_UNIT_REWARD * get_all_combat_units(agent_trajectory)
+        )
+        return min(self.PRODUCTION_REWARD_LIMIT, production_reward)
+
+    def __call__(self, w_score, w_outcome, trajectories):
+        return self.evaluate_game(w_score, w_outcome, trajectories)
+
+    def evaluate_game(
+        self,
+        w_score,
+        w_outcome,
+        trajectories,
+        *,
+        opponent_name=None,
+    ):
+        agent_trajectory = next(
+            trajectory
+            for trajectory in trajectories
+            if trajectory.player == self.agent_player_num
+        )
+        if agent_trajectory.won:
+            result = self.WIN_REWARD
+            if opponent_name == "coacAI":
+                result += self.WIN_REWARD * (self.COACAI_WIN_MULTIPLIER - 1.0)
+        elif agent_trajectory.winner is None:
+            result = self.DRAW_REWARD
+        else:
+            result = self.LOSS_REWARD
+        return result + self.eval_score(trajectories)
     
 
 

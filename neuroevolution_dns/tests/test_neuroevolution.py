@@ -19,6 +19,8 @@ from neuroevolution_dns.fitness_evaluator import (
     EqualChallengeRatio,
     EqualProgressRatio,
     MeanForceRatio,
+    ProductionOutcomeFitness,
+    evaluate_fitness,
 )
 from neuroevolution_dns.neuroevolution import DominatedNoveltySearch
 
@@ -170,6 +172,17 @@ class DominatedNoveltySearchTests(unittest.TestCase):
             [1, 3],
         )
 
+    def test_self_play_keeps_two_candidates_available_for_child_evaluation(self):
+        searcher = DominatedNoveltySearch.__new__(DominatedNoveltySearch)
+        searcher._problem = SimpleNamespace(opponents=[SELF_PLAY_OPPONENT])
+        searcher.popsize = 2
+        searcher._operators = []
+        scores = torch.tensor([1.0, 0.0])
+
+        parents = searcher._select_reproduction_parents(scores)
+
+        self.assertEqual(len(parents), 2)
+
 
 class ConvLSTMProblemTests(unittest.TestCase):
     def test_scores_are_averaged_across_maps(self):
@@ -200,11 +213,12 @@ class ConvLSTMProblemTests(unittest.TestCase):
             _partner_indices,
             completed_scores,
             _ray,
+            _progress,
         ):
             worker_counts.append(problem.evaluation_num_actors)
             if len(worker_counts) == 1:
                 raise ray.exceptions.OutOfMemoryError("node low on memory")
-            completed_scores[(0, 0)] = [0.5]
+            completed_scores[(0, 0, 0)] = [0.5]
 
         with (
             patch.object(problem, "_run_parallel_evaluation", side_effect=run_attempt),
@@ -214,7 +228,7 @@ class ConvLSTMProblemTests(unittest.TestCase):
             scores = problem._evaluate_population_parallel(None, None, None)
 
         self.assertEqual(worker_counts, [4, 2])
-        self.assertEqual(scores, [(0, 0, [0.5])])
+        self.assertEqual(scores, [(0, 0, 0, [0.5])])
 
     def test_parallel_evaluation_falls_back_to_serial_after_single_actor_oom(self):
         import ray
@@ -246,16 +260,182 @@ class ConvLSTMProblemTests(unittest.TestCase):
 
         results = problem._evaluate_population_serial(
             values=[torch.zeros(1)],
-            candidate_buckets=[0],
+            candidate_opponents=[(0,)],
             partner_indices=[None],
-            completed_scores={(0, 0): [0.1]},
+            completed_scores={(0, 0, 0): [0.1]},
         )
 
         self.assertEqual(evaluated_maps, ["map-1"])
         self.assertEqual(
             results,
-            [(0, 0, [0.1]), (0, 1, [0.2])],
+            [(0, 0, 0, [0.1]), (0, 0, 1, [0.2])],
         )
+
+    def test_training_evaluation_progress_reports_counts_and_eta(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        problem = ConvLSTMProblem.__new__(ConvLSTMProblem)
+        problem._evaluation_batch_count = 0
+        problem.evaluation_num_actors = 0
+        output = StringIO()
+
+        with (
+            patch(
+                "neuroevolution_dns.convlstm_problem.time.monotonic",
+                side_effect=[0.0, 0.0, 1.0, 2.0],
+            ),
+            redirect_stdout(output),
+        ):
+            progress = problem._start_evaluation_progress(4, 2)
+            problem._report_evaluation_progress(2, progress)
+            problem._report_evaluation_progress(4, progress)
+
+        self.assertIn("0/4 games (0%)", output.getvalue())
+        self.assertIn("2/4 games (50%)", output.getvalue())
+        self.assertIn("4/4 games (100%)", output.getvalue())
+        self.assertIn("ETA=1s", output.getvalue())
+        self.assertIn("ETA=0s", output.getvalue())
+
+    def test_training_progress_overwrites_one_terminal_line(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        class TerminalBuffer(StringIO):
+            def isatty(self):
+                return True
+
+        problem = ConvLSTMProblem.__new__(ConvLSTMProblem)
+        problem._evaluation_batch_count = 0
+        problem.evaluation_num_actors = 2
+        output = TerminalBuffer()
+
+        with (
+            patch(
+                "neuroevolution_dns.convlstm_problem.time.monotonic",
+                side_effect=[0.0, 0.0, 1.0, 2.0],
+            ),
+            redirect_stdout(output),
+        ):
+            progress = problem._start_evaluation_progress(4, 2)
+            problem._report_evaluation_progress(2, progress)
+            problem._report_evaluation_progress(4, progress)
+
+        self.assertEqual(output.getvalue().count("\n"), 1)
+        self.assertEqual(output.getvalue().count("\r"), 2)
+        self.assertIn("\033[K", output.getvalue())
+
+    def test_all_mode_averages_each_opponent_across_maps(self):
+        class Metric:
+            name = "MapMetric"
+
+            def score_games(self, trajectories):
+                return trajectories[0].score
+
+        class Fitness:
+            def __call__(self, _score_weight, _outcome_weight, trajectories):
+                return trajectories[0].score
+
+        class Evaluator:
+            metrics = [Metric()]
+
+            def __init__(self):
+                self.matchups = []
+
+            def record_game(self, game):
+                self.matchups.append((game.p1, game.map_path))
+                scores = {
+                    ("easy", "small.xml"): (2.0, 0),
+                    ("easy", "large.xml"): (4.0, None),
+                    ("hard", "small.xml"): (-2.0, 1),
+                    ("hard", "large.xml"): (0.0, None),
+                }
+                score, winner = scores[(game.p1, game.map_path)]
+                return (
+                    SimpleNamespace(
+                        score=score,
+                        fitness=score,
+                        winner=winner,
+                        player=0,
+                    ),
+                    SimpleNamespace(
+                        score=score,
+                        fitness=score,
+                        winner=winner,
+                        player=1,
+                    ),
+                )
+
+        game = SimpleNamespace(
+            map_path="small.xml",
+            config=SimpleNamespace(max_steps=10, metrics=[]),
+        )
+        evaluator = Evaluator()
+        problem = ConvLSTMProblem(
+            game=game,
+            map_paths=["small.xml", "large.xml"],
+            population_size=1,
+            opponents=["easy", "hard"],
+            opponent_names=["easy", "hard"],
+            opponent_mode="all",
+            diversity_evaluator=evaluator,
+            fitness_evaluator=Fitness(),
+        )
+        population = problem.generate_batch(1)
+
+        problem.evaluate_population(population)
+
+        self.assertIsNone(problem.initial_candidate_buckets(1))
+        self.assertEqual(
+            set(evaluator.matchups),
+            {
+                ("easy", "small.xml"),
+                ("easy", "large.xml"),
+                ("hard", "small.xml"),
+                ("hard", "large.xml"),
+            },
+        )
+        self.assertTrue(
+            torch.allclose(
+                population.evals.as_subclass(torch.Tensor)[0],
+                torch.tensor([1.0, 1.0]),
+            )
+        )
+        self.assertEqual(
+            problem.summarize_generation_fitness(["easy", "hard"]),
+            {
+                "easy": {"count": 1, "best": 3.0, "mean": 3.0, "worst": 3.0},
+                "hard": {"count": 1, "best": -1.0, "mean": -1.0, "worst": -1.0},
+            },
+        )
+        outcomes = problem.summarize_generation_outcomes(["easy", "hard"])
+        self.assertEqual(
+            outcomes["easy"]["best_wdl"],
+            {"wins": 1, "draws": 1, "losses": 0},
+        )
+        self.assertEqual(
+            outcomes["hard"]["best_wdl"],
+            {"wins": 0, "draws": 1, "losses": 1},
+        )
+
+        evaluator.matchups.clear()
+        problem.reset_generation_outcomes()
+        searcher = DominatedNoveltySearch(
+            problem,
+            operators=[
+                GaussianMutation(
+                    problem,
+                    stdev=0.02,
+                    mutation_probability=0.05,
+                )
+            ],
+            popsize=1,
+            k=1,
+            opponent_mode="all",
+        )
+        self.assertIsNone(searcher.population_buckets)
+        searcher.step()
+        self.assertEqual(len(evaluator.matchups), 8)
 
 
 class FitnessScalingTests(unittest.TestCase):
@@ -272,6 +452,73 @@ class FitnessScalingTests(unittest.TestCase):
         self.assertEqual(scale(None, 0.0), 1.0)
         self.assertEqual(scale(None, -1.0), 0.0)
         self.assertEqual(scale(None, 1.0), 0.0)
+
+
+class ProductionOutcomeFitnessTests(unittest.TestCase):
+    def setUp(self):
+        self.evaluator = ProductionOutcomeFitness(
+            game=SimpleNamespace(),
+            agent_player_num=0,
+        )
+
+    def _score(self, winner, opponent_name=None):
+        trajectory = SimpleNamespace(
+            player=0,
+            winner=winner,
+            won=winner == 0,
+        )
+        with (
+            patch(
+                "neuroevolution_dns.fitness_evaluator.count_produced",
+                side_effect=[1, 0, 1],
+            ),
+            patch(
+                "neuroevolution_dns.fitness_evaluator.resources_generated",
+                return_value=1,
+            ),
+            patch(
+                "neuroevolution_dns.fitness_evaluator.get_all_combat_units",
+                return_value=1,
+            ),
+        ):
+            return evaluate_fitness(
+                self.evaluator,
+                0.0,
+                0.0,
+                [trajectory],
+                opponent_name=opponent_name,
+            )
+
+    def test_outcome_rewards_and_coac_bonus_ignore_weights(self):
+        self.assertAlmostEqual(self._score(0), 24.7)
+        self.assertAlmostEqual(self._score(0, "coacAI"), 64.7)
+        self.assertAlmostEqual(self._score(None), 14.7)
+        self.assertAlmostEqual(self._score(1), 4.7)
+
+    def test_production_reward_is_capped(self):
+        trajectory = SimpleNamespace(player=0, winner=1, won=False)
+        with (
+            patch(
+                "neuroevolution_dns.fitness_evaluator.count_produced",
+                side_effect=[100, 100, 100],
+            ),
+            patch(
+                "neuroevolution_dns.fitness_evaluator.resources_generated",
+                return_value=100,
+            ),
+            patch(
+                "neuroevolution_dns.fitness_evaluator.get_all_combat_units",
+                return_value=100,
+            ),
+        ):
+            fitness = evaluate_fitness(
+                self.evaluator,
+                0.5,
+                0.5,
+                [trajectory],
+            )
+
+        self.assertEqual(fitness, 8.0)
 
 
 class PopulationOpponentTests(unittest.TestCase):
@@ -409,6 +656,7 @@ class PopulationOpponentTests(unittest.TestCase):
             population_size=2,
             diversity_evaluator=evaluator,
             fitness_evaluator=Fitness(),
+            opponent_mode="all",
         )
         problem._sample_self_play_partner = lambda candidate_index, population_size: (
             candidate_index + 1
@@ -419,6 +667,25 @@ class PopulationOpponentTests(unittest.TestCase):
 
         self.assertEqual(len(evaluator.policy_pairs), 2)
         for candidate_policy, opponent_policy in evaluator.policy_pairs:
+            self.assertFalse(torch.equal(candidate_policy, opponent_policy))
+
+        problem.reset_generation_outcomes()
+        searcher = DominatedNoveltySearch(
+            problem,
+            operators=[
+                GaussianMutation(
+                    problem,
+                    stdev=0.02,
+                    mutation_probability=0.05,
+                )
+            ],
+            popsize=2,
+            k=1,
+            opponent_mode="all",
+        )
+        searcher.step()
+        self.assertEqual(len(evaluator.policy_pairs), 6)
+        for candidate_policy, opponent_policy in evaluator.policy_pairs[2:]:
             self.assertFalse(torch.equal(candidate_policy, opponent_policy))
 
     def test_force_masks_broadcast_across_map_sizes(self):

@@ -101,6 +101,33 @@ def save_training_checkpoint(
     _atomic_save(payload, path)
 
 
+def save_generation_checkpoint(
+    directory,
+    searcher,
+    generation,
+    map_path,
+    max_steps,
+    crossover=False,
+    opponents=None,
+    training_config=None,
+    map_paths=None,
+):
+    """Save one resumable generation snapshot without replacing the latest checkpoint."""
+    path = Path(directory) / f"generation_{int(generation):04d}.pt"
+    save_training_checkpoint(
+        path,
+        searcher,
+        generation,
+        map_path,
+        max_steps,
+        crossover=crossover,
+        opponents=opponents,
+        training_config=training_config,
+        map_paths=map_paths,
+    )
+    return path
+
+
 def save_quality_diverse_checkpoint(
     path,
     searcher,

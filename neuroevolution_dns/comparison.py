@@ -3,6 +3,7 @@ from copy import deepcopy
 import gc
 import json
 from pathlib import Path
+import sys
 import time
 
 import numpy as np
@@ -151,7 +152,7 @@ def _report_comparison_progress(completed, total, started, videos_enabled):
         if completed
         else 0.0
     )
-    progress_interval = max(1, total // 25)
+    progress_interval = max(1, (total + 9) // 10)
     if completed != total and completed % progress_interval:
         return
     message = (
@@ -160,7 +161,11 @@ def _report_comparison_progress(completed, total, started, videos_enabled):
     )
     if videos_enabled:
         message += f"; {remaining} GIF jobs remaining"
-    print(message, flush=True)
+    if getattr(sys.stdout, "isatty", lambda: False)():
+        ending = "\n" if completed == total else ""
+        print(f"\r{message}\033[K", end=ending, flush=True)
+    else:
+        print(message, flush=True)
 
 
 def _summarize_matches(matches, metric_names):
@@ -425,6 +430,8 @@ def compare_candidates(
             except ray.exceptions.RayError as error:
                 if not is_ray_memory_error(error, ray):
                     raise
+                if getattr(sys.stdout, "isatty", lambda: False)():
+                    print(flush=True)
                 retry_actor_count = (
                     active_actor_count // 2
                     if active_actor_count > 1
