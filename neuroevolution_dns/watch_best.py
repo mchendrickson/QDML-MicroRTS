@@ -52,6 +52,11 @@ def main():
     parser.add_argument("--train-steps", type=int, default=1000, help="Training game limit.")
     parser.add_argument("--play-steps", type=int, default=1000, help="Viewing game limit.")
     parser.add_argument("--step-speed", type=float, default=30.0, help="Rendered steps per second.")
+    parser.add_argument(
+        "--hidden-dim",
+        type=int,
+        help="ConvLSTM channel width for a new run; loaded checkpoints supply their saved width.",
+    )
     parser.add_argument("--device", default="cpu", choices=("cpu", "cuda"))
     parser.add_argument("--opponents", nargs="+", default=list(DEFAULT_OPPONENTS))
     parser.add_argument("--opponent", dest="single_opponent",
@@ -100,15 +105,17 @@ def main():
 
     checkpoint = None
     subset = None
+    saved_hidden_dim = 16
     if args.load_subset:
         subset = load_best(args.subset_checkpoint)
-        if subset.get("format_version") not in (4, 5):
+        if subset.get("format_version") not in (4, 5, 6):
             raise ValueError("Checkpoint is not a quality-diverse subset")
         if subset.get("algorithm") != "DominatedNoveltySearch":
             raise ValueError("Subset was not created by DominatedNoveltySearch")
         saved_map_paths = subset.get("map_paths", [subset["map_path"]])
         map_paths = args.maps or ([args.map_path] if args.map_path else saved_map_paths)
         train_steps = subset["max_steps"]
+        saved_hidden_dim = int(subset.get("hidden_dim", 16))
     elif args.load_checkpoint:
         checkpoint = load_best(args.checkpoint)
         if checkpoint.get("algorithm") != "DominatedNoveltySearch":
@@ -116,9 +123,23 @@ def main():
         saved_map_paths = checkpoint.get("map_paths", [checkpoint["map_path"]])
         map_paths = args.maps or ([args.map_path] if args.map_path else saved_map_paths)
         train_steps = checkpoint["max_steps"]
+        saved_hidden_dim = int(checkpoint.get("hidden_dim", 16))
     else:
         map_paths = args.maps or [args.map_path or DEFAULT_MAP]
         train_steps = args.train_steps
+
+    if args.hidden_dim is not None and args.hidden_dim < 1:
+        parser.error("--hidden-dim must be positive")
+    if (
+        (args.load_checkpoint or args.load_subset)
+        and args.hidden_dim is not None
+        and args.hidden_dim != saved_hidden_dim
+    ):
+        parser.error("--hidden-dim does not match the loaded checkpoint")
+    hidden_dim = (
+        saved_hidden_dim if args.load_checkpoint or args.load_subset
+        else args.hidden_dim or 16
+    )
 
     map_path = map_paths[0]
     game = Game(
@@ -136,6 +157,7 @@ def main():
         opponents=opponents,
         device=device,
         map_paths=map_paths,
+        hidden_dim=hidden_dim,
         population_size=(
             args.popsize
             if not args.load_checkpoint and not args.load_subset
@@ -212,6 +234,7 @@ def main():
                     "num_gpus_per_actor": None,
                     "map_paths": map_paths,
                     "opponent_mode": "persistent",
+                    "hidden_dim": hidden_dim,
                 },
             )
             print(
@@ -227,6 +250,7 @@ def main():
             map_path,
             args.train_steps,
             map_paths=map_paths,
+            hidden_dim=hidden_dim,
         )
         best_parameters = searcher.population.values[best_index].clone()
 

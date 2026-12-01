@@ -1,4 +1,6 @@
 from copy import deepcopy
+import gc
+import time
 
 import numpy as np
 import torch
@@ -14,7 +16,11 @@ from neuroevolution_dns.fitness_evaluator import (
     WinOrMaximalDominance,
     MeanForceRatio,
 )
-from neuroevolution_dns.evaluation_worker import CandidateEvaluationWorker
+from neuroevolution_dns.evaluation_worker import (
+    CandidateEvaluationWorker,
+    game_outcome_code,
+)
+from neuroevolution_dns.ray_support import is_ray_memory_error
 
 
 class SelfPlayOpponent:
@@ -40,6 +46,7 @@ class ConvLSTMProblem(NEProblem):
         num_gpus_per_actor=None,
         map_paths=None,
         population_size=None,
+        hidden_dim=16,
     ):
         if not 0.0 <= outcome_weight <= 1.0:
             raise ValueError("outcome_weight must be between 0.0 and 1.0")
@@ -51,7 +58,10 @@ class ConvLSTMProblem(NEProblem):
             raise ValueError(
                 "num_gpus_per_actor must be positive and requires num_actors > 0"
             )
+        if int(hidden_dim) < 1:
+            raise ValueError("hidden_dim must be positive")
 
+        self.hidden_dim = int(hidden_dim)
         self.map_paths = tuple(
             str(path) for path in (map_paths if map_paths is not None else (game.map_path,))
         )
@@ -75,6 +85,7 @@ class ConvLSTMProblem(NEProblem):
         self._ray = None
         self._ray_workers = None
         self._owns_ray = False
+        self._generation_outcome_records = []
         
         # Aim for dominance and victory by default, but allow for custom fitness evaluation.
         self.fitness_evaluator = fitness_evaluator
@@ -111,7 +122,7 @@ class ConvLSTMProblem(NEProblem):
             network=ConvLSTMPolicy,
             network_args={
                 "input_dim": 29,
-                "hidden_dim": 16,
+                "hidden_dim": self.hidden_dim,
             },
             network_eval_func=self.evaluate_network,
             initial_bounds=(-0.1, 0.1),
@@ -175,6 +186,10 @@ class ConvLSTMProblem(NEProblem):
             [None for _ in self.map_paths]
             for _ in range(len(population))
         ]
+        map_outcomes = [
+            [None for _ in self.map_paths]
+            for _ in range(len(population))
+        ]
         partner_indices = [
             self._sample_self_play_partner(index, len(population))
             if self.opponents[bucket] is SELF_PLAY_OPPONENT
@@ -188,35 +203,54 @@ class ConvLSTMProblem(NEProblem):
                 candidate_buckets,
                 partner_indices,
             )
-            for candidate_index, map_index, scores in results:
-                map_scores[candidate_index][map_index] = scores
+            if not self.evaluation_num_actors:
+                results = self._evaluate_population_serial(
+                    values,
+                    candidate_buckets,
+                    partner_indices,
+                    {
+                        (candidate_index, map_index): scores
+                        for candidate_index, map_index, scores in results
+                    },
+                )
         else:
-            for candidate_index, bucket in enumerate(candidate_buckets):
-                partner_index = partner_indices[candidate_index]
-                candidate_policy = deepcopy(
-                    self.parameterize_net(values[candidate_index])
+            results = self._evaluate_population_serial(
+                values,
+                candidate_buckets,
+                partner_indices,
+            )
+        for candidate_index, map_index, scores in results:
+            score_values = np.asarray(scores, dtype=np.float32)
+            expected_size = len(self.diversity_evaluator.metrics) + 2
+            if score_values.shape != (expected_size,):
+                raise RuntimeError(
+                    "candidate evaluation returned an unexpected score shape: "
+                    f"expected {(expected_size,)}, got {score_values.shape}"
                 )
-                partner_policy = (
-                    deepcopy(self.parameterize_net(values[partner_index]))
-                    if partner_index is not None
-                    else None
+            outcome_code = int(score_values[-1])
+            if outcome_code not in (-1, 0, 1):
+                raise RuntimeError(
+                    f"candidate evaluation returned invalid outcome {score_values[-1]}"
                 )
-                for map_index, game in enumerate(self.games):
-                    map_scores[candidate_index][map_index] = (
-                        self._evaluate_candidate_map(
-                            game,
-                            candidate_policy,
-                            partner_policy,
-                            bucket,
-                        )
-                    )
+            map_scores[candidate_index][map_index] = score_values[:-1]
+            map_outcomes[candidate_index][map_index] = outcome_code
 
         evaluations = []
-        for candidate_scores in map_scores:
+        for candidate_index, candidate_scores in enumerate(map_scores):
             if any(scores is None for scores in candidate_scores):
                 raise RuntimeError("candidate evaluation did not return every map score")
+            if any(outcome is None for outcome in map_outcomes[candidate_index]):
+                raise RuntimeError(
+                    "candidate evaluation did not return every game outcome"
+                )
             score = self.aggregate_scores(candidate_scores)
             evaluations.append([score[-1], *score[:-1]])
+        self._generation_outcome_records.append(
+            (
+                tuple(candidate_buckets),
+                tuple(tuple(outcomes) for outcomes in map_outcomes),
+            )
+        )
         population.set_evals(
             torch.as_tensor(
                 evaluations,
@@ -225,9 +259,93 @@ class ConvLSTMProblem(NEProblem):
             )
         )
 
+    def reset_generation_outcomes(self):
+        """Forget match outcomes from prior generations before a new search step."""
+        self._generation_outcome_records.clear()
+
+    def summarize_generation_outcomes(self, opponent_names):
+        """Summarize evaluated W/D/L records by opponent, including the best candidate."""
+        opponent_names = list(opponent_names)
+        if len(opponent_names) != len(self.opponents):
+            raise ValueError("opponent_names must match the configured opponents")
+
+        summary = {
+            name: {
+                "evaluated_candidates": 0,
+                "matches": 0,
+                "wins": 0,
+                "draws": 0,
+                "losses": 0,
+                "best_wdl": None,
+            }
+            for name in opponent_names
+        }
+        for candidate_buckets, candidate_outcomes in self._generation_outcome_records:
+            for bucket, outcomes in zip(candidate_buckets, candidate_outcomes):
+                opponent_summary = summary[opponent_names[bucket]]
+                wins = sum(outcome == 1 for outcome in outcomes)
+                draws = sum(outcome == 0 for outcome in outcomes)
+                losses = sum(outcome == -1 for outcome in outcomes)
+                opponent_summary["evaluated_candidates"] += 1
+                opponent_summary["matches"] += len(outcomes)
+                opponent_summary["wins"] += wins
+                opponent_summary["draws"] += draws
+                opponent_summary["losses"] += losses
+                candidate_wdl = {
+                    "wins": wins,
+                    "draws": draws,
+                    "losses": losses,
+                }
+                best_wdl = opponent_summary["best_wdl"]
+                if best_wdl is None or (
+                    wins,
+                    draws,
+                    -losses,
+                ) > (
+                    best_wdl["wins"],
+                    best_wdl["draws"],
+                    -best_wdl["losses"],
+                ):
+                    opponent_summary["best_wdl"] = candidate_wdl
+        return summary
+
     def evaluate(self, population):
         """Evaluate a batch using the same population bucket assignment as training."""
         self.evaluate_population(population)
+
+    def _evaluate_population_serial(
+        self,
+        values,
+        candidate_buckets,
+        partner_indices,
+        completed_scores=None,
+    ):
+        completed_scores = dict(completed_scores or {})
+        for candidate_index, bucket in enumerate(candidate_buckets):
+            partner_index = partner_indices[candidate_index]
+            candidate_policy = deepcopy(
+                self.parameterize_net(values[candidate_index])
+            )
+            partner_policy = (
+                deepcopy(self.parameterize_net(values[partner_index]))
+                if partner_index is not None
+                else None
+            )
+            for map_index, game in enumerate(self.games):
+                key = (candidate_index, map_index)
+                if key in completed_scores:
+                    continue
+                scores = self._evaluate_candidate_map(
+                    game,
+                    candidate_policy,
+                    partner_policy,
+                    bucket,
+                )
+                completed_scores[key] = scores
+        return [
+            (candidate_index, map_index, scores)
+            for (candidate_index, map_index), scores in completed_scores.items()
+        ]
 
     def evaluate_network(self, _network):
         raise RuntimeError(
@@ -293,7 +411,10 @@ class ConvLSTMProblem(NEProblem):
             self.outcome_weight,
             trajectories,
         )
-        return np.append(diversity_scores, fitness)
+        return np.append(
+            np.append(diversity_scores, fitness),
+            game_outcome_code(trajectories),
+        )
 
     def _evaluate_population_parallel(
         self,
@@ -303,6 +424,58 @@ class ConvLSTMProblem(NEProblem):
     ):
         import ray
 
+        completed_scores = {}
+        while self.evaluation_num_actors:
+            try:
+                self._run_parallel_evaluation(
+                    values,
+                    candidate_buckets,
+                    partner_indices,
+                    completed_scores,
+                    ray,
+                )
+                return [
+                    (candidate_index, map_index, scores)
+                    for (candidate_index, map_index), scores
+                    in completed_scores.items()
+                ]
+            except ray.exceptions.RayError as error:
+                if not is_ray_memory_error(error, ray):
+                    raise
+
+                previous_actor_count = self.evaluation_num_actors
+                self.close_evaluation_workers()
+                self.evaluation_num_actors = (
+                    previous_actor_count // 2
+                    if previous_actor_count > 1
+                    else 0
+                )
+                next_mode = (
+                    f"{self.evaluation_num_actors} actors"
+                    if self.evaluation_num_actors
+                    else "serial evaluation"
+                )
+                print(
+                    "Ray memory pressure during training evaluation; "
+                    f"retrying with {next_mode}",
+                    flush=True,
+                )
+                gc.collect()
+                time.sleep(2)
+
+        return [
+            (candidate_index, map_index, scores)
+            for (candidate_index, map_index), scores in completed_scores.items()
+        ]
+
+    def _run_parallel_evaluation(
+        self,
+        values,
+        candidate_buckets,
+        partner_indices,
+        completed_scores,
+        ray,
+    ):
         if self._ray_workers is None:
             if not ray.is_initialized():
                 ray.init(include_dashboard=False, log_to_driver=False)
@@ -324,6 +497,7 @@ class ConvLSTMProblem(NEProblem):
                 "fitness_evaluator": self.fitness_evaluator,
                 "outcome_weight": self.outcome_weight,
                 "device": self.device,
+                "hidden_dim": self.hidden_dim,
             }
             remote_worker = ray.remote(CandidateEvaluationWorker)
             worker_options = {"num_cpus": 1}
@@ -348,14 +522,20 @@ class ConvLSTMProblem(NEProblem):
             self._ray = ray
 
         jobs = []
-        job_index = 0
         for candidate_index, bucket_index in enumerate(candidate_buckets):
             partner_index = partner_indices[candidate_index]
             partner_values = (
                 values[partner_index] if partner_index is not None else None
             )
             for map_index in range(len(self.map_paths)):
-                worker = self._ray_workers[job_index % len(self._ray_workers)]
+                if (candidate_index, map_index) in completed_scores:
+                    continue
+                environment_index = (
+                    map_index * len(self.opponents) + bucket_index
+                )
+                worker = self._ray_workers[
+                    environment_index % len(self._ray_workers)
+                ]
                 jobs.append(
                     (
                         candidate_index,
@@ -368,14 +548,16 @@ class ConvLSTMProblem(NEProblem):
                         ),
                     )
                 )
-                job_index += 1
 
-        completed_scores = self._ray.get([result for _, _, result in jobs])
-        return [
-            (candidate_index, map_index, score)
-            for (candidate_index, map_index, _), score
-            in zip(jobs, completed_scores)
-        ]
+        pending = {
+            result_ref: (candidate_index, map_index)
+            for candidate_index, map_index, result_ref in jobs
+        }
+        while pending:
+            ready, _ = ray.wait(list(pending), num_returns=1)
+            result_ref = ready[0]
+            key = pending.pop(result_ref)
+            completed_scores[key] = ray.get(result_ref)
 
     def close_evaluation_workers(self):
         """Release Ray actors created for parallel candidate evaluation."""

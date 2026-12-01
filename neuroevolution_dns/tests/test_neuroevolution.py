@@ -14,6 +14,7 @@ from evotorch.operators import GaussianMutation
 from neuroevolution_dns.convlstm_policy import ConvLSTMPolicy
 from neuroevolution_dns.convlstm_problem import ConvLSTMProblem
 from neuroevolution_dns.convlstm_problem import SELF_PLAY_OPPONENT
+from neuroevolution_dns.evaluation_worker import CandidateEvaluationWorker
 from neuroevolution_dns.fitness_evaluator import (
     EqualChallengeRatio,
     EqualProgressRatio,
@@ -56,6 +57,15 @@ class ConvLSTMPolicyTests(unittest.TestCase):
         self.assertEqual(next_state[0].shape, state[0].shape)
         self.assertEqual(next_state[1].shape, state[1].shape)
 
+    def test_non_default_hidden_width_is_used_by_the_policy(self):
+        policy = ConvLSTMPolicy(hidden_dim=24).eval()
+        observation = torch.randn(1, 29, 8, 8)
+        _, state = policy(observation, all_legal_mask(8, 8))
+
+        self.assertEqual(state[0].shape, (1, 24, 4, 4))
+        self.assertEqual(state[1].shape, (1, 24, 4, 4))
+
+
     def test_masked_components_cannot_be_selected(self):
         observation = torch.randn(1, 29, 8, 8)
         mask = torch.zeros((1, NUM_ACTIONS, 8, 8), dtype=torch.bool)
@@ -83,6 +93,26 @@ class ConvLSTMPolicyTests(unittest.TestCase):
         self.assertEqual(actions.shape, (1, 7, 16, 16))
         self.assertEqual(next_state[0].shape, (1, 16, 8, 8))
         self.assertEqual(next_state[1].shape, (1, 16, 8, 8))
+
+
+class EvaluationWorkerTests(unittest.TestCase):
+    def test_worker_parameterizes_with_configured_hidden_width(self):
+        class FakePolicy(torch.nn.Module):
+            def __init__(self, **kwargs):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.zeros(1))
+                self.hidden_dim = kwargs["hidden_dim"]
+
+        worker = CandidateEvaluationWorker.__new__(CandidateEvaluationWorker)
+        worker.device = torch.device("cpu")
+        worker.hidden_dim = 24
+        with patch(
+            "neuroevolution_dns.evaluation_worker.ConvLSTMPolicy",
+            FakePolicy,
+        ):
+            policy = worker._parameterize(torch.zeros(1))
+
+        self.assertEqual(policy.hidden_dim, 24)
 
 
 class DominatedNoveltySearchTests(unittest.TestCase):
@@ -157,6 +187,76 @@ class ConvLSTMProblemTests(unittest.TestCase):
             )
         )
 
+    def test_parallel_evaluation_reduces_workers_and_retries_after_ray_oom(self):
+        import ray
+
+        problem = ConvLSTMProblem.__new__(ConvLSTMProblem)
+        problem.evaluation_num_actors = 4
+        worker_counts = []
+
+        def run_attempt(
+            _values,
+            _candidate_buckets,
+            _partner_indices,
+            completed_scores,
+            _ray,
+        ):
+            worker_counts.append(problem.evaluation_num_actors)
+            if len(worker_counts) == 1:
+                raise ray.exceptions.OutOfMemoryError("node low on memory")
+            completed_scores[(0, 0)] = [0.5]
+
+        with (
+            patch.object(problem, "_run_parallel_evaluation", side_effect=run_attempt),
+            patch.object(problem, "close_evaluation_workers"),
+            patch("neuroevolution_dns.convlstm_problem.time.sleep"),
+        ):
+            scores = problem._evaluate_population_parallel(None, None, None)
+
+        self.assertEqual(worker_counts, [4, 2])
+        self.assertEqual(scores, [(0, 0, [0.5])])
+
+    def test_parallel_evaluation_falls_back_to_serial_after_single_actor_oom(self):
+        import ray
+
+        problem = ConvLSTMProblem.__new__(ConvLSTMProblem)
+        problem.evaluation_num_actors = 1
+
+        def fail_with_oom(*_args):
+            raise ray.exceptions.OutOfMemoryError("node low on memory")
+
+        with (
+            patch.object(problem, "_run_parallel_evaluation", side_effect=fail_with_oom),
+            patch.object(problem, "close_evaluation_workers"),
+            patch("neuroevolution_dns.convlstm_problem.time.sleep"),
+        ):
+            results = problem._evaluate_population_parallel(None, None, None)
+
+        self.assertEqual(results, [])
+        self.assertEqual(problem.evaluation_num_actors, 0)
+
+    def test_serial_fallback_keeps_scores_completed_before_ray_oom(self):
+        problem = ConvLSTMProblem.__new__(ConvLSTMProblem)
+        problem.games = ["map-0", "map-1"]
+        evaluated_maps = []
+        problem.parameterize_net = lambda _values: object()
+        problem._evaluate_candidate_map = (
+            lambda game, *_args: evaluated_maps.append(game) or [0.2]
+        )
+
+        results = problem._evaluate_population_serial(
+            values=[torch.zeros(1)],
+            candidate_buckets=[0],
+            partner_indices=[None],
+            completed_scores={(0, 0): [0.1]},
+        )
+
+        self.assertEqual(evaluated_maps, ["map-1"])
+        self.assertEqual(
+            results,
+            [(0, 0, [0.1]), (0, 1, [0.2])],
+        )
+
 
 class FitnessScalingTests(unittest.TestCase):
     def test_equal_challenge_rewards_balanced_force_ratios(self):
@@ -220,9 +320,10 @@ class PopulationOpponentTests(unittest.TestCase):
             def record_game(self, game):
                 self.played_maps.append(game.map_path)
                 score = 0.2 if game.map_path == "small.xml" else 0.6
+                winner = 0 if game.map_path == "small.xml" else None
                 return (
-                    SimpleNamespace(score=score),
-                    SimpleNamespace(score=score),
+                    SimpleNamespace(score=score, winner=winner, player=0),
+                    SimpleNamespace(score=score, winner=winner, player=1),
                 )
 
         first_game = SimpleNamespace(
@@ -237,8 +338,13 @@ class PopulationOpponentTests(unittest.TestCase):
             opponents=["bot0", "bot1", "bot2", "bot3"],
             diversity_evaluator=evaluator,
             fitness_evaluator=Fitness(),
+            hidden_dim=24,
         )
         population = problem.generate_batch(1)
+        self.assertEqual(
+            problem.parameterize_net(population.values[0]).conv1.out_channels,
+            24,
+        )
         problem.evaluate_population(population, candidate_buckets=[2])
 
         self.assertEqual(
@@ -246,6 +352,14 @@ class PopulationOpponentTests(unittest.TestCase):
             ["small.xml", "large.xml"],
         )
         self.assertEqual([game.p1 for game in problem.games], ["bot2", "bot2"])
+        outcome_summary = problem.summarize_generation_outcomes(
+            ["bot0", "bot1", "bot2", "bot3"]
+        )
+        self.assertEqual(
+            outcome_summary["bot2"]["best_wdl"],
+            {"wins": 1, "draws": 1, "losses": 0},
+        )
+        self.assertEqual(outcome_summary["bot2"]["matches"], 2)
         self.assertTrue(
             torch.allclose(
                 population.evals.as_subclass(torch.Tensor)[0],
@@ -275,8 +389,10 @@ class PopulationOpponentTests(unittest.TestCase):
                         game.p1.policy.parameters()
                     ).detach().clone(),
                 ))
-                trajectory = SimpleNamespace(score=0.0)
-                return trajectory, trajectory
+                return (
+                    SimpleNamespace(score=0.0, winner=None, player=0),
+                    SimpleNamespace(score=0.0, winner=None, player=1),
+                )
 
         class Fitness:
             def __call__(self, score_weight, outcome_weight, trajectories):
@@ -341,8 +457,10 @@ class PopulationOpponentTests(unittest.TestCase):
             def record_game(self, game):
                 self.opponents.append(game.p1)
                 score = next(game.p0.policy.parameters()).detach().flatten()[0].item()
-                trajectory = SimpleNamespace(score=score)
-                return trajectory, trajectory
+                return (
+                    SimpleNamespace(score=score, winner=None, player=0),
+                    SimpleNamespace(score=score, winner=None, player=1),
+                )
 
         class Fitness:
             def __call__(self, *args):
@@ -492,8 +610,10 @@ class PopulationOpponentTests(unittest.TestCase):
             def record_game(self, game):
                 self.opponents.append(game.p1)
                 score = next(game.p0.policy.parameters()).detach().flatten()[0].item()
-                trajectory = SimpleNamespace(score=score)
-                return trajectory, trajectory
+                return (
+                    SimpleNamespace(score=score, winner=None, player=0),
+                    SimpleNamespace(score=score, winner=None, player=1),
+                )
 
         class Fitness:
             def __call__(self, *args):

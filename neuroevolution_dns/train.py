@@ -263,6 +263,12 @@ def main():
     parser.add_argument("--generations", type=int, default=20, help="Generations to run.")
     parser.add_argument("--popsize", type=int, default=8, help="Population size.")
     parser.add_argument("--max-steps", type=int, default=1000, help="Step limit per game.")
+    parser.add_argument(
+        "--hidden-dim",
+        type=int,
+        default=16,
+        help="ConvLSTM channel width; use a new checkpoint when changing it.",
+    )
     parser.add_argument("--checkpoint", default="runs/conv_lstm_best.pt", help="Checkpoint path.")
     parser.add_argument(
         "--subset-checkpoint",
@@ -342,7 +348,8 @@ def main():
         default=2,
         help=(
             "Ray workers for candidate/map evaluation and final comparisons; "
-            "use 0 to disable parallelism."
+            "worker count is reduced and unfinished work retried after Ray memory "
+            "pressure; use 0 to disable parallelism."
         ),
     )
     parser.add_argument(
@@ -358,6 +365,23 @@ def main():
     )
     parser.add_argument("--comparison-count", type=int, default=4,
                         help="Number of high-fitness policies to compare after training.")
+    parser.add_argument(
+        "--comparison-candidates",
+        nargs="+",
+        type=int,
+        help=(
+            "Explicit zero-based population indices to compare; when provided, "
+            "these override --comparison-count."
+        ),
+    )
+    parser.add_argument(
+        "--comparison-maps",
+        nargs="+",
+        help=(
+            "Subset of map paths from --maps for comparison games and GIFs; "
+            "defaults to all training maps."
+        ),
+    )
     parser.add_argument("--comparison-file",
                         help="Write post-training opponent comparison as JSON.")
     parser.add_argument("--comparison-videos",
@@ -402,6 +426,16 @@ def main():
         parser.error("--num-actors must be non-negative")
     if args.comparison_count < 1 or args.comparison_count > args.popsize:
         parser.error("--comparison-count must be between 1 and --popsize")
+    if args.hidden_dim < 1:
+        parser.error("--hidden-dim must be positive")
+    if args.comparison_candidates is not None:
+        if len(set(args.comparison_candidates)) != len(args.comparison_candidates):
+            parser.error("--comparison-candidates must not contain duplicates")
+        if any(
+            index < 0 or index >= args.popsize
+            for index in args.comparison_candidates
+        ):
+            parser.error("comparison candidate indices must be within --popsize")
     if args.num_gpus_per_actor is not None:
         if args.num_actors < 1:
             parser.error("--num-gpus-per-actor requires --num-actors > 0")
@@ -420,6 +454,17 @@ def main():
     if args.maps and args.map_path:
         parser.error("use either --maps or --map, not both")
     map_paths = args.maps or [args.map_path or DEFAULT_MAP]
+    if args.comparison_maps is not None:
+        if len(set(args.comparison_maps)) != len(args.comparison_maps):
+            parser.error("--comparison-maps must not contain duplicates")
+        unavailable_maps = [
+            path for path in args.comparison_maps if path not in map_paths
+        ]
+        if unavailable_maps:
+            parser.error(
+                "--comparison-maps must be selected from --maps: "
+                + ", ".join(unavailable_maps)
+            )
     opponent_names = [args.single_opponent] if args.single_opponent else args.opponents
     if len(set(opponent_names)) != len(opponent_names):
         parser.error("--opponents must not contain duplicates")
@@ -448,6 +493,7 @@ def main():
         num_gpus_per_actor=args.num_gpus_per_actor,
         map_paths=map_paths,
         population_size=args.popsize,
+        hidden_dim=args.hidden_dim,
         game=game,
     )
     searcher = make_searcher(
@@ -499,6 +545,13 @@ def main():
         if checkpoint.get("format_version", 0) >= 9:
             expected_config["map_paths"] = map_paths
         checkpoint_version = checkpoint.get("format_version", 0)
+        if checkpoint_version >= 12:
+            expected_config["hidden_dim"] = args.hidden_dim
+        elif args.hidden_dim != 16:
+            raise ValueError(
+                "Legacy checkpoints use hidden_dim=16; start a new run to "
+                "change --hidden-dim."
+            )
         if checkpoint_version >= 11:
             expected_config["opponent_mode"] = args.opponent_mode
         elif checkpoint_version >= 10:
@@ -562,6 +615,7 @@ def main():
         for generation in range(first_generation, first_generation + args.generations):
             generation_started = time.perf_counter()
 
+            problem.reset_generation_outcomes()
             searcher.step()
 
             generation_elapsed = time.perf_counter() - generation_started
@@ -571,11 +625,15 @@ def main():
                 searcher,
                 opponent_names,
             )
+            opponent_outcomes = problem.summarize_generation_outcomes(
+                opponent_names
+            )
             record = {
                 "generation": generation,
                 "elapsed_seconds": elapsed,
                 "generation_seconds": generation_elapsed,
                 "opponent_fitness": per_opponent_fitness,
+                "opponent_outcomes": opponent_outcomes,
                 **diversity,
             }
             final_generation = generation == first_generation + args.generations - 1
@@ -599,18 +657,47 @@ def main():
                         "num_gpus_per_actor": args.num_gpus_per_actor,
                         "map_paths": map_paths,
                         "opponent_mode": args.opponent_mode,
+                        "hidden_dim": args.hidden_dim,
                     },
                 )
             if generation % args.log_every == 0 or final_generation:
                 write_log(args.log_file, record)
                 print(
-                    f"generation={generation} elapsed_seconds={elapsed:.2f} "
-                    f"generation_seconds={generation_elapsed:.2f} "
-                    f"mean_novelty={record['mean_novelty']:.3f} "
-                    f"max_novelty={record['max_novelty']:.3f} "
-                    f"mean_pairwise_distance={record['mean_pairwise_distance']:.3f} "
-                    f"opponent_fitness={json.dumps(per_opponent_fitness, sort_keys=True)}"
+                    f"generation={generation} elapsed={elapsed:.1f}s "
+                    f"generation_time={generation_elapsed:.1f}s"
                 )
+                print(
+                    f"  diversity: mean_novelty={record['mean_novelty']:.3f}, "
+                    f"max_novelty={record['max_novelty']:.3f}, "
+                    f"mean_pairwise_distance="
+                    f"{record['mean_pairwise_distance']:.3f}"
+                )
+                for opponent_name in opponent_names:
+                    outcome = opponent_outcomes[opponent_name]
+                    best = outcome["best_wdl"]
+                    best_text = (
+                        f"{best['wins']}-{best['draws']}-{best['losses']}/"
+                        f"{len(problem.map_paths)}"
+                        if best is not None
+                        else "n/a"
+                    )
+                    fitness = per_opponent_fitness[opponent_name]
+                    survivor_fitness = (
+                        "n/a"
+                        if fitness["best"] is None
+                        else (
+                            f"{fitness['best']:.3f}/"
+                            f"{fitness['mean']:.3f}/"
+                            f"{fitness['worst']:.3f}"
+                        )
+                    )
+                    print(
+                        f"  {opponent_name}: best W-D-L={best_text}; "
+                        f"all={outcome['wins']}-{outcome['draws']}-"
+                        f"{outcome['losses']} ({outcome['matches']} matches, "
+                        f"{outcome['evaluated_candidates']} candidates); "
+                        f"survivor fitness best/mean/worst={survivor_fitness}"
+                    )
 
     try:
         if args.profile:
@@ -632,21 +719,25 @@ def main():
         map_paths[0],
         args.max_steps,
         map_paths=map_paths,
+        hidden_dim=args.hidden_dim,
     )
     print(f"saved_subset={args.subset_checkpoint} size={args.subset_size}")
 
     if not args.skip_comparison:
-        evaluations = searcher.population.evals.as_subclass(torch.Tensor)
-        comparison_novelty = searcher.compute_selection_scores(
-            evaluations[:, 0],
-            evaluations[:, 1:],
-            searcher.population_buckets,
-        )
-        candidate_indices = searcher.select_population(
-            comparison_novelty,
-            searcher.population_buckets,
-            count=args.comparison_count,
-        ).tolist()
+        if args.comparison_candidates is not None:
+            candidate_indices = args.comparison_candidates
+        else:
+            evaluations = searcher.population.evals.as_subclass(torch.Tensor)
+            comparison_novelty = searcher.compute_selection_scores(
+                evaluations[:, 0],
+                evaluations[:, 1:],
+                searcher.population_buckets,
+            )
+            candidate_indices = searcher.select_population(
+                comparison_novelty,
+                searcher.population_buckets,
+                count=args.comparison_count,
+            ).tolist()
         comparison = compare_candidates(
             problem,
             searcher.population,
@@ -661,6 +752,7 @@ def main():
             step_speed=args.comparison_step_speed,
             num_actors=args.num_actors,
             num_gpus_per_actor=args.num_gpus_per_actor,
+            comparison_map_paths=args.comparison_maps,
         )
         if args.comparison_file:
             save_comparison(args.comparison_file, comparison)

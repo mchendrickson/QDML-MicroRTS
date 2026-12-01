@@ -9,6 +9,28 @@ from neuroevolution_dns.convlstm_agent import ConvLSTMAgent
 from neuroevolution_dns.convlstm_policy import ConvLSTMPolicy
 
 
+def game_outcome_code(trajectories, agent_player_num=0):
+    """Return 1 for a win, 0 for a draw, or -1 for a loss."""
+    agent_trajectory = next(
+        (
+            trajectory
+            for trajectory in trajectories
+            if trajectory.player == agent_player_num
+        ),
+        None,
+    )
+    if agent_trajectory is None:
+        raise ValueError("game trajectories do not include the agent player")
+    winner = agent_trajectory.winner
+    if winner is None:
+        return 0
+    if winner == agent_player_num:
+        return 1
+    if winner in (0, 1):
+        return -1
+    raise ValueError(f"Unexpected game winner: {winner!r}")
+
+
 class CandidateEvaluationWorker:
     """Ray actor for isolated MicroRTS candidate/map evaluations."""
 
@@ -21,6 +43,7 @@ class CandidateEvaluationWorker:
         fitness_evaluator,
         outcome_weight,
         device,
+        hidden_dim=16,
     ):
         torch.set_num_threads(1)
         self.map_paths = tuple(map_paths)
@@ -29,6 +52,7 @@ class CandidateEvaluationWorker:
         self.fitness_evaluator = deepcopy(fitness_evaluator)
         self.outcome_weight = outcome_weight
         self.device = torch.device(device)
+        self.hidden_dim = int(hidden_dim)
         self.games = {
             (map_index, bucket_index): Game(
                 None,
@@ -72,10 +96,17 @@ class CandidateEvaluationWorker:
             self.outcome_weight,
             trajectories,
         )
-        return np.asarray([*diversity_scores, fitness], dtype=np.float32)
+        return np.asarray(
+            [
+                *diversity_scores,
+                fitness,
+                game_outcome_code(trajectories),
+            ],
+            dtype=np.float32,
+        )
 
     def _parameterize(self, values):
-        policy = ConvLSTMPolicy(input_dim=29, hidden_dim=16).to(self.device)
+        policy = ConvLSTMPolicy(input_dim=29, hidden_dim=self.hidden_dim).to(self.device)
         vector_to_parameters(
             torch.as_tensor(values, dtype=torch.float32, device=self.device),
             policy.parameters(),

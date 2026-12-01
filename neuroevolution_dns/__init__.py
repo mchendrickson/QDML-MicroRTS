@@ -25,17 +25,28 @@ Useful training options include:
     --crossover
         Enable simulated binary crossover before Gaussian mutation.
     --num-actors N
-        Evaluate candidate/map and final comparison jobs using N isolated Ray workers.
+        Evaluate jobs using N Ray workers. On Ray memory pressure, reduce worker
+        count and retry unfinished work; use 0 for serial execution.
     --checkpoint PATH
         Save a resumable training checkpoint.
+    --log-file PATH
+        Append generation summaries, including per-opponent W/D/L totals, as JSON Lines.
     --resume
         Resume from the checkpoint supplied by --checkpoint.
     --comparison-count N
         Compare N DNS-selected candidates after training.
+    --comparison-candidates INDEX [INDEX ...]
+        Compare these zero-based population indices instead of DNS selection.
+    --comparison-maps MAP [MAP ...]
+        Limit comparison games and GIFs to these paths from --maps.
+    --hidden-dim N
+        Set the ConvLSTM width; use a different checkpoint for each width.
     --comparison-file PATH
         Save per-candidate and per-opponent comparison results as JSON.
     --comparison-videos DIRECTORY
-        Save candidate/opponent comparisons as GIF files.
+        Save candidate/opponent/map comparisons as individual GIF files named
+        candidate_<population-index>_<opponent>_<map-name>.gif. Open the GIF
+        files individually in an image viewer.
     --skip-comparison-videos
         Run final comparisons and save JSON without capturing GIFs.
 

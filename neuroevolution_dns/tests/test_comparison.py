@@ -7,10 +7,61 @@ from unittest.mock import patch
 
 import torch
 
-from neuroevolution_dns.comparison import compare_candidates
+from neuroevolution_dns.comparison import (
+    ComparisonEvaluationWorker,
+    compare_candidates,
+)
 
 
 class ComparisonTests(unittest.TestCase):
+    def test_worker_keeps_separate_environments_for_bot_and_self_play(self):
+        bot = object()
+
+        class FakeGame:
+            def __init__(self, _p0, p1, _map_path, _config, reuse_env):
+                self.p0 = None
+                self.p1 = p1
+                self.reuse_env = reuse_env
+
+        class FakePolicy(torch.nn.Module):
+            def __init__(self, **kwargs):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.zeros(1))
+                self.hidden_dim = kwargs["hidden_dim"]
+
+        def fake_agent(policy, device):
+            return SimpleNamespace(policy=policy, device=device)
+
+        with (
+            patch("neuroevolution_dns.comparison.Game", FakeGame),
+            patch("neuroevolution_dns.comparison.ConvLSTMPolicy", FakePolicy),
+            patch("neuroevolution_dns.comparison.ConvLSTMAgent", side_effect=fake_agent),
+            patch(
+                "neuroevolution_dns.comparison._play_match",
+                side_effect=lambda game, *_args: game,
+            ),
+            patch("neuroevolution_dns.comparison.torch.set_num_threads"),
+        ):
+            worker = ComparisonEvaluationWorker(
+                ["map.xml"],
+                max_steps=10,
+                opponents=[bot, None],
+                metrics=[],
+                device="cpu",
+                hidden_dim=24,
+            )
+            bot_game = worker.evaluate(
+                torch.zeros(1), None, 0, 0, None, 30.0
+            )
+            self_play_game = worker.evaluate(
+                torch.zeros(1), torch.ones(1), 1, 0, None, 30.0
+            )
+
+        self.assertIsNot(bot_game, self_play_game)
+        self.assertIs(bot_game.p1, bot)
+        self.assertIsNotNone(self_play_game.p1)
+        self.assertEqual(bot_game.p0.policy.hidden_dim, 24)
+
     def test_outcome_summary_uses_game_result_and_reports_metric_means(self):
         class Metric:
             name = "Behavior"
@@ -42,6 +93,7 @@ class ComparisonTests(unittest.TestCase):
                 map_path="maps/test.xml",
                 config=SimpleNamespace(max_steps=100),
             ),
+            map_paths=("maps/test.xml", "maps/test_2.xml"),
             parameterize_net=lambda _parameters: object(),
             _get_evaluation_device=lambda: torch.device("cpu"),
         )
@@ -59,6 +111,7 @@ class ComparisonTests(unittest.TestCase):
                 [0],
                 ["wins", "losses", "draws"],
                 ["wins", "losses", "draws"],
+                comparison_map_paths=["maps/test_2.xml"],
             )
 
         candidate = result["candidates"][0]
@@ -75,6 +128,11 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(candidate["summary"]["mean_metrics"], {"Behavior": 0.25})
         self.assertEqual(result["opponents"]["wins"]["candidate_wins"], 1)
         self.assertEqual(result["metadata"]["max_steps"], 100)
+        self.assertEqual(result["metadata"]["map_paths"], ["maps/test_2.xml"])
+        self.assertEqual(
+            candidate["opponents"]["wins"]["maps"][0]["map_path"],
+            "maps/test_2.xml",
+        )
         self.assertIn("3 games remaining", progress.getvalue())
         self.assertIn("0 games remaining", progress.getvalue())
 
@@ -87,6 +145,129 @@ class ComparisonTests(unittest.TestCase):
                 ["opponent"],
                 [],
             )
+
+    def test_ray_memory_pressure_retries_only_unfinished_games_with_fewer_workers(self):
+        class FakeRayError(Exception):
+            pass
+
+        class FakeOutOfMemoryError(FakeRayError):
+            pass
+
+        class FakeFuture:
+            def __init__(self, map_index):
+                self.map_index = map_index
+
+        class FakeWorker:
+            def __init__(self, ray):
+                self.ray = ray
+                self.evaluate = SimpleNamespace(remote=self._evaluate)
+
+            def _evaluate(
+                self,
+                _candidate_values,
+                _partner_values,
+                _opponent_index,
+                map_index,
+                _video_path,
+                _step_speed,
+            ):
+                self.ray.evaluated_maps.append(map_index)
+                return FakeFuture(map_index)
+
+        class FakeRemoteWorker:
+            def __init__(self, ray):
+                self.ray = ray
+
+            def options(self, **_options):
+                return self
+
+            def remote(self, **_config):
+                self.ray.current_actor_count += 1
+                return FakeWorker(self.ray)
+
+        class FakeRay:
+            exceptions = SimpleNamespace(
+                RayError=FakeRayError,
+                OutOfMemoryError=FakeOutOfMemoryError,
+            )
+
+            def __init__(self):
+                self.evaluated_maps = []
+                self.current_actor_count = 0
+                self.killed_actor_count = 0
+                self.actor_counts_by_attempt = []
+                self.failed_once = False
+
+            def is_initialized(self):
+                return True
+
+            def cluster_resources(self):
+                return {"CPU": 2}
+
+            def remote(self, _worker_class):
+                return FakeRemoteWorker(self)
+
+            def put(self, value):
+                return value
+
+            def wait(self, refs, num_returns):
+                return refs[:num_returns], refs[num_returns:]
+
+            def get(self, future):
+                if future.map_index == 1 and not self.failed_once:
+                    self.failed_once = True
+                    raise FakeOutOfMemoryError("node low on memory")
+                return {
+                    "map_path": f"map-{future.map_index}.xml",
+                    "outcome": "win",
+                    "win_loss": 1.0,
+                    "metrics": {},
+                }
+
+            def kill(self, _worker):
+                self.killed_actor_count += 1
+                if self.killed_actor_count == self.current_actor_count:
+                    self.actor_counts_by_attempt.append(self.current_actor_count)
+                    self.current_actor_count = 0
+                    self.killed_actor_count = 0
+
+        fake_ray = FakeRay()
+        problem = SimpleNamespace(
+            diversity_evaluator=SimpleNamespace(metrics=[]),
+            game=SimpleNamespace(
+                map_path="map-0.xml",
+                config=SimpleNamespace(max_steps=1),
+            ),
+            map_paths=("map-0.xml", "map-1.xml"),
+            device="cpu",
+            parameterize_net=lambda _parameters: object(),
+            _get_evaluation_device=lambda: torch.device("cpu"),
+        )
+
+        class Population:
+            values = torch.zeros((1, 1))
+            evals = torch.tensor([[0.8]])
+
+            def __len__(self):
+                return len(self.values)
+
+        with patch.dict("sys.modules", {"ray": fake_ray}):
+            result = compare_candidates(
+                problem,
+                Population(),
+                [0],
+                ["bot"],
+                [object()],
+                num_actors=2,
+            )
+
+        self.assertEqual(fake_ray.actor_counts_by_attempt, [2, 1])
+        self.assertEqual(fake_ray.evaluated_maps.count(0), 1)
+        self.assertEqual(fake_ray.evaluated_maps.count(1), 2)
+        self.assertEqual(
+            result["candidates"][0]["opponents"]["bot"]["candidate_wins"],
+            2,
+        )
 
 
 if __name__ == "__main__":

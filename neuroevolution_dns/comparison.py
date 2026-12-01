@@ -1,5 +1,6 @@
 """Compare selected policies against MicroRTS opponents and summarize results."""
 from copy import deepcopy
+import gc
 import json
 from pathlib import Path
 import time
@@ -14,6 +15,7 @@ from recorder import GameRecorder
 from neuroevolution_dns.convlstm_agent import ConvLSTMAgent
 from neuroevolution_dns.convlstm_policy import ConvLSTMPolicy
 from neuroevolution_dns.convlstm_problem import SELF_PLAY_OPPONENT
+from neuroevolution_dns.ray_support import is_ray_memory_error
 
 
 _OUTCOME_SCORES = {"win": 1.0, "draw": 0.0, "loss": -1.0}
@@ -75,16 +77,25 @@ def _play_match(game, map_path, metrics, video_path, step_speed):
 
 
 class ComparisonEvaluationWorker:
-    """Run comparison games in an isolated Ray worker with reusable map environments."""
+    """Run comparison games with reusable environments per map and opponent."""
 
-    def __init__(self, map_paths, max_steps, opponents, metrics, device):
+    def __init__(
+        self,
+        map_paths,
+        max_steps,
+        opponents,
+        metrics,
+        device,
+        hidden_dim=16,
+    ):
         torch.set_num_threads(1)
         self.map_paths = tuple(map_paths)
         self.opponents = tuple(opponents)
         self.metrics = deepcopy(metrics)
         self.device = torch.device(device)
+        self.hidden_dim = int(hidden_dim)
         self.games = {
-            map_index: Game(
+            (map_index, opponent_index): Game(
                 None,
                 None,
                 map_path,
@@ -92,6 +103,7 @@ class ComparisonEvaluationWorker:
                 reuse_env=True,
             )
             for map_index, map_path in enumerate(self.map_paths)
+            for opponent_index in range(len(self.opponents))
         }
 
     def evaluate(
@@ -103,7 +115,7 @@ class ComparisonEvaluationWorker:
         video_path,
         step_speed,
     ):
-        game = self.games[map_index]
+        game = self.games[(map_index, opponent_index)]
         candidate_policy = self._parameterize(candidate_values)
         game.p0 = ConvLSTMAgent(candidate_policy, device=self.device)
         opponent = self.opponents[opponent_index]
@@ -123,7 +135,7 @@ class ComparisonEvaluationWorker:
         )
 
     def _parameterize(self, values):
-        policy = ConvLSTMPolicy(input_dim=29, hidden_dim=16).to(self.device)
+        policy = ConvLSTMPolicy(input_dim=29, hidden_dim=self.hidden_dim).to(self.device)
         vector_to_parameters(
             torch.as_tensor(values, dtype=torch.float32, device=self.device),
             policy.parameters(),
@@ -184,6 +196,7 @@ def compare_candidates(
     step_speed=30.0,
     num_actors=0,
     num_gpus_per_actor=None,
+    comparison_map_paths=None,
 ):
     """Evaluate selected policies and report progress as comparison games finish."""
     candidate_indices = [int(index) for index in candidate_indices]
@@ -220,6 +233,19 @@ def compare_candidates(
     )
     if not map_paths:
         raise ValueError("at least one map is required")
+    if comparison_map_paths is not None:
+        selected_map_paths = [str(path) for path in comparison_map_paths]
+        if not selected_map_paths:
+            raise ValueError("comparison_map_paths must contain at least one map")
+        if len(set(selected_map_paths)) != len(selected_map_paths):
+            raise ValueError("comparison_map_paths must not contain duplicates")
+        unavailable_maps = [path for path in selected_map_paths if path not in map_paths]
+        if unavailable_maps:
+            raise ValueError(
+                "comparison maps must be part of the configured training maps: "
+                + ", ".join(unavailable_maps)
+            )
+        map_paths = selected_map_paths
     if len(set(metric_names)) != len(metric_names):
         raise ValueError("diversity metric names must be unique")
     if population.evals.shape[1] - 1 != len(metric_names):
@@ -299,86 +325,137 @@ def compare_candidates(
             map_result["self_play_opponent_index"] = job["partner_index"]
         candidate["opponents"][opponent_name]["maps"][job["map_index"]] = map_result
 
+    completed_job_indices = set()
+    active_actor_count = num_actors
     if num_actors:
         import ray
 
-        owns_ray = not ray.is_initialized()
-        workers = []
-        if owns_ray:
-            ray.init(include_dashboard=False, log_to_driver=False)
-        try:
-            available_cpus = int(ray.cluster_resources().get("CPU", 0))
-            if num_actors > available_cpus:
-                raise ValueError(
-                    f"requested {num_actors} comparison actors but Ray has "
-                    f"{available_cpus} CPU resources"
-                )
-            worker_options = {"num_cpus": 1}
-            if num_gpus_per_actor is not None:
-                available_gpus = ray.cluster_resources().get("GPU", 0.0)
-                required_gpus = float(num_gpus_per_actor) * num_actors
-                if required_gpus > available_gpus:
+        while active_actor_count:
+            owns_ray = not ray.is_initialized()
+            workers = []
+            retry_actor_count = None
+            try:
+                if owns_ray:
+                    ray.init(include_dashboard=False, log_to_driver=False)
+                available_cpus = int(ray.cluster_resources().get("CPU", 0))
+                if active_actor_count > available_cpus:
                     raise ValueError(
-                        f"requested {required_gpus:g} comparison GPU resources "
-                        f"but Ray has {available_gpus:g}"
+                        f"requested {active_actor_count} comparison actors but Ray has "
+                        f"{available_cpus} CPU resources"
                     )
-                worker_options["num_gpus"] = float(num_gpus_per_actor)
-            worker_config = {
-                "map_paths": map_paths,
-                "max_steps": problem.game.config.max_steps,
-                "opponents": [
-                    None if opponent is SELF_PLAY_OPPONENT else opponent
-                    for opponent in opponents
-                ],
-                "metrics": metrics,
-                "device": str(problem.device),
-            }
-            remote_worker = ray.remote(ComparisonEvaluationWorker)
-            workers = [
-                remote_worker.options(**worker_options).remote(**worker_config)
-                for _ in range(num_actors)
-            ]
-            parameter_refs = {
-                index: ray.put(values)
-                for index, values in population_values.items()
-            }
-            pending = {}
-            for job_index, job in enumerate(jobs):
-                partner_ref = (
-                    parameter_refs[job["partner_index"]]
-                    if job["partner_index"] is not None
-                    else None
-                )
-                worker = workers[job_index % num_actors]
-                result_ref = worker.evaluate.remote(
-                    parameter_refs[job["candidate_index"]],
-                    partner_ref,
-                    job["opponent_index"],
-                    job["map_index"],
-                    job["video_path"],
-                    step_speed,
-                )
-                pending[result_ref] = job
+                worker_options = {"num_cpus": 1}
+                if num_gpus_per_actor is not None:
+                    available_gpus = ray.cluster_resources().get("GPU", 0.0)
+                    required_gpus = float(num_gpus_per_actor) * active_actor_count
+                    if required_gpus > available_gpus:
+                        raise ValueError(
+                            f"requested {required_gpus:g} comparison GPU resources "
+                            f"but Ray has {available_gpus:g}"
+                        )
+                    worker_options["num_gpus"] = float(num_gpus_per_actor)
+                worker_config = {
+                    "map_paths": map_paths,
+                    "max_steps": problem.game.config.max_steps,
+                    "opponents": [
+                        None if opponent is SELF_PLAY_OPPONENT else opponent
+                        for opponent in opponents
+                    ],
+                    "metrics": metrics,
+                    "device": str(problem.device),
+                    "hidden_dim": getattr(problem, "hidden_dim", 16),
+                }
+                remote_worker = ray.remote(ComparisonEvaluationWorker)
+                workers = [
+                    remote_worker.options(**worker_options).remote(**worker_config)
+                    for _ in range(active_actor_count)
+                ]
+                workers_by_map = [[] for _ in map_paths]
+                if active_actor_count >= len(map_paths):
+                    for worker_index, worker in enumerate(workers):
+                        workers_by_map[worker_index % len(map_paths)].append(worker)
+                else:
+                    for map_index in range(len(map_paths)):
+                        workers_by_map[map_index].append(
+                            workers[map_index % active_actor_count]
+                        )
 
-            while pending:
-                ready, _ = ray.wait(list(pending), num_returns=1)
-                result_ref = ready[0]
-                job = pending.pop(result_ref)
-                store_result(job, ray.get(result_ref))
-                completed_games += 1
-                _report_comparison_progress(
-                    completed_games,
-                    total_games,
-                    started,
-                    videos_path is not None,
+                parameter_refs = {
+                    index: ray.put(values)
+                    for index, values in population_values.items()
+                }
+                pending = {}
+                dispatch_counts = [0] * len(map_paths)
+                for job_index, job in enumerate(jobs):
+                    if job_index in completed_job_indices:
+                        continue
+                    partner_ref = (
+                        parameter_refs[job["partner_index"]]
+                        if job["partner_index"] is not None
+                        else None
+                    )
+                    map_index = job["map_index"]
+                    map_workers = workers_by_map[map_index]
+                    worker = map_workers[
+                        dispatch_counts[map_index] % len(map_workers)
+                    ]
+                    dispatch_counts[map_index] += 1
+                    result_ref = worker.evaluate.remote(
+                        parameter_refs[job["candidate_index"]],
+                        partner_ref,
+                        job["opponent_index"],
+                        map_index,
+                        job["video_path"],
+                        step_speed,
+                    )
+                    pending[result_ref] = (job_index, job)
+
+                while pending:
+                    ready, _ = ray.wait(list(pending), num_returns=1)
+                    result_ref = ready[0]
+                    job_index, job = pending.pop(result_ref)
+                    store_result(job, ray.get(result_ref))
+                    completed_job_indices.add(job_index)
+                    completed_games += 1
+                    _report_comparison_progress(
+                        completed_games,
+                        total_games,
+                        started,
+                        videos_path is not None,
+                    )
+            except ray.exceptions.RayError as error:
+                if not is_ray_memory_error(error, ray):
+                    raise
+                retry_actor_count = (
+                    active_actor_count // 2
+                    if active_actor_count > 1
+                    else 0
                 )
-        finally:
-            for worker in workers:
-                ray.kill(worker)
-            if owns_ray:
-                ray.shutdown()
-    else:
-        for job in jobs:
+                next_mode = (
+                    f"{retry_actor_count} workers"
+                    if retry_actor_count
+                    else "serial execution"
+                )
+                print(
+                    "Ray memory pressure during comparison; "
+                    f"retrying unfinished games with {next_mode}",
+                    flush=True,
+                )
+            finally:
+                for worker in workers:
+                    ray.kill(worker)
+                if owns_ray and ray.is_initialized():
+                    ray.shutdown()
+
+            if retry_actor_count is None:
+                break
+            active_actor_count = retry_actor_count
+            gc.collect()
+            time.sleep(2)
+
+    if not num_actors or active_actor_count == 0:
+        for job_index, job in enumerate(jobs):
+            if job_index in completed_job_indices:
+                continue
             candidate_index = job["candidate_index"]
             partner_index = job["partner_index"]
             policy = deepcopy(
@@ -419,6 +496,7 @@ def compare_candidates(
                     step_speed,
                 ),
             )
+            completed_job_indices.add(job_index)
             completed_games += 1
             _report_comparison_progress(
                 completed_games,
