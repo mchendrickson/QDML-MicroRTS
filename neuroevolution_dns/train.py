@@ -61,9 +61,12 @@ import cProfile
 import json
 from pathlib import Path
 import pstats
+import random
+import secrets
 import time
 
 from gym_microrts import microrts_ai
+import numpy as np
 import torch
 from evotorch.operators import GaussianMutation, SimulatedBinaryCrossOver
 
@@ -77,6 +80,11 @@ from neuroevolution_dns.checkpoint import (
 from neuroevolution_dns.comparison import compare_candidates, save_comparison
 from neuroevolution_dns.convlstm_problem import ConvLSTMProblem
 from neuroevolution_dns.convlstm_problem import SELF_PLAY_OPPONENT
+from neuroevolution_dns.descriptor_analysis import (
+    describe_metrics,
+    mean_pairwise_descriptor_distance,
+    descriptor_population_summary,
+)
 from neuroevolution_dns.neuroevolution import DominatedNoveltySearch
 from neuroevolution_dns.fitness_evaluator import (
     EqualProgressRatio,
@@ -157,6 +165,14 @@ def write_log(path, record):
             file.write(json.dumps(record) + "\n")
 
 
+def seed_everything(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
 def make_searcher(
     problem,
     popsize,
@@ -194,7 +210,7 @@ def make_searcher(
     )
 
 
-def population_diversity(searcher):
+def population_diversity(searcher, metric_metadata, coverage_bins=3):
     """Return novelty and descriptor-spread statistics for the current population."""
     evaluations = searcher.population.evals.as_subclass(torch.Tensor)
     descriptors = evaluations[:, 1:]
@@ -205,20 +221,8 @@ def population_diversity(searcher):
         searcher.population_buckets,
     )
 
-    if len(descriptors) < 2:
-        mean_pairwise_distance = 0.0
-    else:
-        distances = torch.cdist(descriptors, descriptors)
-        upper_triangle = distances[
-            torch.triu_indices(
-                len(descriptors),
-                len(descriptors),
-                offset=1,
-                device=descriptors.device,
-            ).unbind()
-        ]
-        mean_pairwise_distance = float(upper_triangle.mean().item())
-        
+    mean_pairwise_distance = mean_pairwise_descriptor_distance(descriptors)
+
     # Compute mean and max novelty, ignoring infinite values, unless all values are infinite.
     finite_novelty = novelty[torch.isfinite(novelty)]
     if len(finite_novelty) == 0:
@@ -232,7 +236,29 @@ def population_diversity(searcher):
         "mean_novelty": mean_novelty,
         "max_novelty": max_novelty,
         "mean_pairwise_distance": mean_pairwise_distance,
+        "descriptor_analysis": descriptor_population_summary(
+            fitness,
+            descriptors,
+            novelty,
+            metric_metadata,
+            bins=coverage_bins,
+        ),
     }
+
+
+def print_run_metadata(metadata):
+    seed = metadata["seed"]
+    seed_text = str(seed) if seed is not None else "unrecorded (legacy checkpoint)"
+    print(f"run seed: {seed_text}")
+    print(
+        "behavior descriptors "
+        f"(scores in [-1, 1]; {metadata['coverage_bins']} uniform bins per metric):"
+    )
+    for index, metric in enumerate(metadata["descriptors"]):
+        print(
+            f"  D{index}: {metric['name']} "
+            f"[{metric['min']:.1f}, {metric['max']:.1f}]"
+        )
 
 
 def opponent_fitness_summary(searcher, opponent_names):
@@ -292,6 +318,11 @@ def main():
         help="Number of policies to save in the quality-diverse subset.",
     )
     parser.add_argument("--resume", action="store_true", help="Resume from the checkpoint.")
+    parser.add_argument(
+        "--seed",
+        type=int,
+        help="Random seed; generated automatically for new runs and restored on resume.",
+    )
     parser.add_argument("--device", default="cpu", choices=("cpu", "cuda"))
     parser.add_argument(
         "--opponents",
@@ -359,6 +390,14 @@ def main():
         help=(
             "Directory for a full resumable checkpoint of every generation, "
             "so earlier populations remain available for later comparison."
+        ),
+    )
+    parser.add_argument(
+        "--coverage-bins",
+        type=int,
+        help=(
+            "Uniform bins per descriptor for reported coverage; defaults to the "
+            "saved setting on resume or 3 for a new run."
         ),
     )
     parser.add_argument("--log-every", type=int, default=1)
@@ -440,6 +479,10 @@ def main():
         )
     if args.checkpoint_every < 1 or args.log_every < 1:
         parser.error("--checkpoint-every and --log-every must be positive")
+    if args.coverage_bins is not None and args.coverage_bins < 1:
+        parser.error("--coverage-bins must be positive")
+    if args.seed is not None and not 0 <= args.seed <= 2**32 - 1:
+        parser.error("--seed must be between 0 and 4294967295")
     if not 0.0 <= args.outcome_weight <= 1.0:
         parser.error("--outcome-weight must be between 0.0 and 1.0")
     if args.q < 1:
@@ -498,6 +541,39 @@ def main():
         parser.error("self_play requires --popsize of at least 2")
     opponents = resolve_opponents(opponent_names)
 
+    checkpoint = load_best(args.checkpoint) if args.resume else None
+    saved_run_metadata = (
+        checkpoint.get("run_metadata", {})
+        if checkpoint is not None
+        else {}
+    )
+    if args.coverage_bins is None:
+        args.coverage_bins = (
+            saved_run_metadata.get("coverage_bins", 3)
+            if checkpoint is not None
+            else 3
+        )
+    saved_seed = saved_run_metadata.get("seed")
+    if (
+        saved_seed is not None
+        and args.seed is not None
+        and args.seed != saved_seed
+    ):
+        parser.error("--seed must match the seed recorded in the resumed checkpoint")
+    if saved_seed is not None:
+        run_seed = int(saved_seed)
+    elif args.resume:
+        if args.seed is not None:
+            parser.error(
+                "the resumed checkpoint does not record a seed; "
+                "the original run seed cannot be overridden"
+            )
+        run_seed = None
+    else:
+        run_seed = args.seed if args.seed is not None else secrets.randbelow(2**32)
+    if run_seed is not None:
+        seed_everything(run_seed)
+
     game_config = GameConfig(render=False, verbose=False, max_steps=args.max_steps)
     game = Game(
         p0=None,    # Will be set in evaluate_network
@@ -522,6 +598,22 @@ def main():
         opponent_mode=args.opponent_mode,
         game=game,
     )
+    descriptor_metadata = describe_metrics(problem.diversity_evaluator.metrics)
+    if (
+        checkpoint is not None
+        and saved_run_metadata.get("descriptors") is not None
+        and saved_run_metadata["descriptors"] != descriptor_metadata
+    ):
+        raise ValueError(
+            "Checkpoint descriptors do not match the configured behavior metrics"
+        )
+    run_metadata = {
+        "seed": run_seed,
+        "descriptors": descriptor_metadata,
+        "coverage_bins": args.coverage_bins,
+        "coverage_binning": "uniform",
+    }
+    print_run_metadata(run_metadata)
     searcher = make_searcher(
         problem,
         args.popsize,
@@ -533,7 +625,6 @@ def main():
 
     first_generation = 1
     if args.resume:
-        checkpoint = load_best(args.checkpoint)
         if checkpoint.get("algorithm") != "DominatedNoveltySearch":
             raise ValueError("Checkpoint was not created by DominatedNoveltySearch")
         if checkpoint.get("crossover", False) != args.crossover:
@@ -629,6 +720,19 @@ def main():
             searcher.set_population_buckets(saved_buckets)
         # EvoTorch does not expose a public setter for this counter.
         searcher._steps_count = int(checkpoint["generation"])
+        if checkpoint.get("python_rng_state") is not None:
+            random.setstate(checkpoint["python_rng_state"])
+        numpy_rng_state = checkpoint.get("numpy_rng_state")
+        if numpy_rng_state is not None:
+            np.random.set_state(
+                (
+                    numpy_rng_state["name"],
+                    np.asarray(numpy_rng_state["keys"], dtype=np.uint32),
+                    numpy_rng_state["position"],
+                    numpy_rng_state["has_gaussian"],
+                    numpy_rng_state["cached_gaussian"],
+                )
+            )
         torch.set_rng_state(checkpoint["torch_rng_state"])
         cuda_rng_states = checkpoint.get("torch_cuda_rng_states")
         if cuda_rng_states is not None:
@@ -646,12 +750,19 @@ def main():
 
             generation_elapsed = time.perf_counter() - generation_started
             elapsed = time.perf_counter() - started
-            diversity = population_diversity(searcher)
+            diversity = population_diversity(
+                searcher,
+                descriptor_metadata,
+                coverage_bins=args.coverage_bins,
+            )
             per_opponent_fitness = opponent_fitness_summary(
                 searcher,
                 opponent_names,
             )
             opponent_outcomes = problem.summarize_generation_outcomes(
+                opponent_names
+            )
+            map_analysis = problem.summarize_generation_map_metrics(
                 opponent_names
             )
             record = {
@@ -660,6 +771,8 @@ def main():
                 "generation_seconds": generation_elapsed,
                 "opponent_fitness": per_opponent_fitness,
                 "opponent_outcomes": opponent_outcomes,
+                "map_analysis": map_analysis,
+                "run_metadata": run_metadata,
                 **diversity,
             }
             final_generation = generation == first_generation + args.generations - 1
@@ -683,6 +796,7 @@ def main():
                     "opponent_mode": args.opponent_mode,
                     "hidden_dim": args.hidden_dim,
                 },
+                "run_metadata": run_metadata,
             }
             if generation % args.checkpoint_every == 0 or final_generation:
                 save_training_checkpoint(
@@ -707,6 +821,36 @@ def main():
                     f"mean_pairwise_distance="
                     f"{record['mean_pairwise_distance']:.3f}"
                 )
+                descriptor_analysis = record["descriptor_analysis"]
+                coverage = descriptor_analysis["coverage"]
+                most_diverse = descriptor_analysis["most_diverse_candidate"]
+                novelty_text = (
+                    "inf"
+                    if most_diverse["novelty_is_infinite"]
+                    else f"{most_diverse['novelty']:.3f}"
+                )
+                values_text = ", ".join(
+                    f"D{index}={value:+.2f}"
+                    for index, value in enumerate(
+                        most_diverse["descriptors"].values()
+                    )
+                )
+                spread_text = "; ".join(
+                    f"D{index} mean+/-std={metric['mean']:+.2f}/"
+                    f"{metric['std']:.2f} "
+                    f"[{metric['min']:+.2f},{metric['max']:+.2f}]"
+                    for index, metric in enumerate(
+                        descriptor_analysis["per_metric"]
+                    )
+                )
+                print(
+                    f"  descriptors: coverage={coverage['occupied_cells']}/"
+                    f"{coverage['total_cells']} ({coverage['percentage']:.2f}%); "
+                    f"most-novel candidate={most_diverse['index']} "
+                    f"fitness={most_diverse['fitness']:.3f} "
+                    f"novelty={novelty_text}; values=[{values_text}]"
+                )
+                print(f"  descriptor population: {spread_text}")
                 for opponent_name in opponent_names:
                     outcome = opponent_outcomes[opponent_name]
                     best = outcome["best_wdl"]

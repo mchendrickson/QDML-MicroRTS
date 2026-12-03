@@ -5,12 +5,25 @@ Examples:
     python -m neuroevolution_dns.train --resume --checkpoint runs/conv_lstm.pt
 """
 from pathlib import Path
+import random
 
+import numpy as np
 import torch
 
 
 def _plain_tensor(values):
     return torch.from_numpy(values.detach().cpu().numpy().copy())
+
+
+def _numpy_rng_state():
+    name, keys, position, has_gaussian, cached_gaussian = np.random.get_state()
+    return {
+        "name": name,
+        "keys": keys.tolist(),
+        "position": position,
+        "has_gaussian": has_gaussian,
+        "cached_gaussian": cached_gaussian,
+    }
 
 
 def _atomic_save(payload, path):
@@ -59,6 +72,7 @@ def save_training_checkpoint(
     opponents=None,
     training_config=None,
     map_paths=None,
+    run_metadata=None,
 ):
     """Save the current best policy and search state to resume training."""
     population = searcher.population
@@ -76,7 +90,7 @@ def save_training_checkpoint(
         best_fitness = population_evals[best_index, 0]
 
     payload = {
-        "format_version": 12,
+        "format_version": 13,
         "algorithm": type(searcher).__name__,
         "parameters": _plain_tensor(population.values[best_index]),
         "fitness": float(best_fitness),
@@ -88,9 +102,12 @@ def save_training_checkpoint(
         "crossover": bool(crossover),
         "opponents": list(opponents) if opponents is not None else None,
         "training_config": training_config,
+        "run_metadata": dict(run_metadata or {}),
         "population_values": _plain_tensor(population.values),
         "population_evals": population_evals,
         "population_buckets": getattr(searcher, "population_buckets", None),
+        "python_rng_state": random.getstate(),
+        "numpy_rng_state": _numpy_rng_state(),
         "torch_rng_state": torch.get_rng_state(),
         "torch_cuda_rng_states": (
             torch.cuda.get_rng_state_all()
@@ -111,6 +128,7 @@ def save_generation_checkpoint(
     opponents=None,
     training_config=None,
     map_paths=None,
+    run_metadata=None,
 ):
     """Save one resumable generation snapshot without replacing the latest checkpoint."""
     path = Path(directory) / f"generation_{int(generation):04d}.pt"
@@ -124,6 +142,7 @@ def save_generation_checkpoint(
         opponents=opponents,
         training_config=training_config,
         map_paths=map_paths,
+        run_metadata=run_metadata,
     )
     return path
 
@@ -187,7 +206,7 @@ def load_best(path):
     """Load either a policy-only or resumable checkpoint."""
     checkpoint = torch.load(path, map_location="cpu")
     if checkpoint.get("format_version") not in (
-        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13
     ):
         raise ValueError(f"Unsupported checkpoint format: {path}")
     return checkpoint

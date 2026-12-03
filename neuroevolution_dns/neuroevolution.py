@@ -457,7 +457,25 @@ class DominatedNoveltySearch(
         fitness: torch.Tensor,
         descriptors: torch.Tensor,
     ) -> torch.Tensor:
+        return self.compute_dominated_novelty(
+            fitness,
+            descriptors,
+            k=self.k,
+            q=getattr(self, "q", 1),
+        )
+
+    @staticmethod
+    def compute_dominated_novelty(
+        fitness: torch.Tensor,
+        descriptors: torch.Tensor,
+        k: int,
+        q: int,
+    ) -> torch.Tensor:
         """Return mean distance to each candidate's nearest fitter neighbors."""
+        if k < 1:
+            raise ValueError("k must be positive")
+        if q < 1:
+            raise ValueError("q must be positive")
         if fitness.ndim != 1:
             raise ValueError("fitness must be one-dimensional")
         if descriptors.ndim != 2:
@@ -480,7 +498,7 @@ class DominatedNoveltySearch(
         fitter.fill_diagonal_(False)
 
         # Account for cases where there are fewer candidates than k.
-        available_columns = min(self.k, descriptors.shape[0] - 1)
+        available_columns = min(k, descriptors.shape[0] - 1)
         
         # If there are multiple candidates with no strictly fitter neighbors, we want to
         # assign infinite novelty scores to the most distant of them. To do this, we will
@@ -499,7 +517,7 @@ class DominatedNoveltySearch(
             unmatched_scores = (nearest_distances_to_unmatched.sum(dim=1) / available_columns).masked_fill(has_strictly_fitter, -torch.inf) # shape: (population)
 
             # Select up to q most distant unmatched candidates to assign an infinite novelty score to.
-            most_distant_unmatched = torch.topk(unmatched_scores, min(self.q, num_unmatched), largest=True, dim=0).indices # shape: (min(q, population),)
+            most_distant_unmatched = torch.topk(unmatched_scores, min(q, num_unmatched), largest=True, dim=0).indices # shape: (min(q, population),)
             inf_mask = torch.zeros_like(fitness, dtype=torch.bool) # shape: (population)
             inf_mask[most_distant_unmatched] = True # shape: (population)
 
@@ -518,7 +536,7 @@ class DominatedNoveltySearch(
         # at the same index.
         neighbor_count = torch.minimum(
             fitter_count,
-            torch.full_like(fitter_count, self.k),
+            torch.full_like(fitter_count, k),
         )   # Shape: (population).
 
         # Get the distances to the nearest fitter neighbors.

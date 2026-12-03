@@ -574,6 +574,102 @@ def compare_candidates(
     }
 
 
+def record_candidate_until_win(
+    problem,
+    population,
+    candidate_index,
+    opponent_name,
+    opponent,
+    map_paths,
+    videos_dir,
+    max_attempts,
+    step_speed=30.0,
+):
+    """Record repeated matches until the candidate wins or the attempt limit."""
+    candidate_index = int(candidate_index)
+    max_attempts = int(max_attempts)
+    map_paths = [str(path) for path in map_paths]
+    if candidate_index < 0 or candidate_index >= len(population):
+        raise ValueError("candidate index is outside the population")
+    if max_attempts < 1:
+        raise ValueError("max_attempts must be positive")
+    if not map_paths or len(set(map_paths)) != len(map_paths):
+        raise ValueError("map_paths must contain unique maps")
+    configured_maps = getattr(problem, "map_paths", None)
+    if configured_maps is None:
+        configured_maps = (problem.game.map_path,)
+    configured_maps = set(configured_maps)
+    unavailable_maps = [path for path in map_paths if path not in configured_maps]
+    if unavailable_maps:
+        raise ValueError(
+            "video maps must be part of the configured training maps: "
+            + ", ".join(unavailable_maps)
+        )
+
+    output = Path(videos_dir)
+    output.mkdir(parents=True, exist_ok=True)
+    metrics = problem.diversity_evaluator.metrics
+    candidate_values = population.values[candidate_index].detach().cpu()
+    attempts = []
+    for attempt_index in range(max_attempts):
+        map_path = map_paths[attempt_index % len(map_paths)]
+        partner_index = (
+            _sample_other_candidate(candidate_index, len(population))
+            if opponent is SELF_PLAY_OPPONENT
+            else None
+        )
+        policy = deepcopy(problem.parameterize_net(candidate_values))
+        agent = ConvLSTMAgent(
+            policy=policy,
+            device=problem._get_evaluation_device(),
+        )
+        if partner_index is not None:
+            partner_values = population.values[partner_index].detach().cpu()
+            partner_policy = deepcopy(problem.parameterize_net(partner_values))
+            game_opponent = ConvLSTMAgent(
+                policy=partner_policy,
+                device=problem._get_evaluation_device(),
+            )
+        else:
+            game_opponent = opponent
+        game = Game(
+            agent,
+            game_opponent,
+            map_path,
+            GameConfig(
+                render=False,
+                verbose=False,
+                max_steps=problem.game.config.max_steps,
+            ),
+        )
+        video_path = output / f"attempt_{attempt_index + 1:04d}.gif"
+        result = _play_match(
+            game,
+            map_path,
+            metrics,
+            str(video_path),
+            step_speed,
+        )
+        result["attempt"] = attempt_index + 1
+        if partner_index is not None:
+            result["self_play_opponent_index"] = partner_index
+        attempts.append(result)
+        if result["outcome"] == "win":
+            break
+
+    summary = _summarize_matches(attempts, [metric.name for metric in metrics])
+    return {
+        "candidate_index": candidate_index,
+        "opponent": opponent_name,
+        "win_found": any(result["outcome"] == "win" for result in attempts),
+        "attempts": len(attempts),
+        "max_attempts": max_attempts,
+        "map_paths_attempted": [result["map_path"] for result in attempts],
+        "summary": summary,
+        "matches": attempts,
+    }
+
+
 def save_comparison(path, comparison):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)

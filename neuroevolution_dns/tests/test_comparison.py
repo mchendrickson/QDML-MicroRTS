@@ -1,6 +1,7 @@
 """Focused tests for comparison result fields and aggregation."""
 from contextlib import redirect_stdout
 from io import StringIO
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -11,6 +12,7 @@ from neuroevolution_dns.comparison import (
     ComparisonEvaluationWorker,
     _report_comparison_progress,
     compare_candidates,
+    record_candidate_until_win,
 )
 
 
@@ -157,6 +159,80 @@ class ComparisonTests(unittest.TestCase):
         )
         self.assertIn("3 games remaining", progress.getvalue())
         self.assertIn("0 games remaining", progress.getvalue())
+
+    def test_video_attempts_stop_on_win_or_report_exhausted_limit(self):
+        class Population:
+            values = torch.zeros((2, 1))
+
+            def __len__(self):
+                return len(self.values)
+
+        problem = SimpleNamespace(
+            diversity_evaluator=SimpleNamespace(metrics=[]),
+            game=SimpleNamespace(config=SimpleNamespace(max_steps=10)),
+            map_paths=("first.xml", "second.xml"),
+            parameterize_net=lambda _parameters: object(),
+            _get_evaluation_device=lambda: torch.device("cpu"),
+        )
+        outcomes = iter(("loss", "win"))
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch("neuroevolution_dns.comparison.Game"),
+            patch("neuroevolution_dns.comparison.ConvLSTMAgent"),
+            patch(
+                "neuroevolution_dns.comparison._play_match",
+                side_effect=lambda _game, map_path, *_args: {
+                    "map_path": map_path,
+                    "outcome": next(outcomes),
+                    "win_loss": 1.0,
+                    "metrics": {},
+                },
+            ) as play_match,
+        ):
+            result = record_candidate_until_win(
+                problem,
+                Population(),
+                0,
+                "coacAI",
+                object(),
+                ["first.xml", "second.xml"],
+                directory,
+                max_attempts=5,
+            )
+
+        self.assertTrue(result["win_found"])
+        self.assertEqual(result["attempts"], 2)
+        self.assertEqual(result["map_paths_attempted"], ["first.xml", "second.xml"])
+        self.assertEqual(play_match.call_count, 2)
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch("neuroevolution_dns.comparison.Game"),
+            patch("neuroevolution_dns.comparison.ConvLSTMAgent"),
+            patch(
+                "neuroevolution_dns.comparison._play_match",
+                return_value={
+                    "map_path": "first.xml",
+                    "outcome": "draw",
+                    "win_loss": 0.0,
+                    "metrics": {},
+                },
+            ) as play_match,
+        ):
+            result = record_candidate_until_win(
+                problem,
+                Population(),
+                0,
+                "coacAI",
+                object(),
+                ["first.xml"],
+                directory,
+                max_attempts=3,
+            )
+
+        self.assertFalse(result["win_found"])
+        self.assertEqual(result["attempts"], 3)
+        self.assertEqual(play_match.call_count, 3)
 
     def test_rejects_mismatched_opponent_names_and_instances(self):
         with self.assertRaisesRegex(ValueError, "same nonzero count"):

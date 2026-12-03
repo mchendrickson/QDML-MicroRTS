@@ -318,6 +318,15 @@ class ConvLSTMProblem(NEProblem):
                 "candidate_opponents": tuple(
                     tuple(opponents) for opponents in candidate_opponents
                 ),
+                "map_scores": tuple(
+                    tuple(
+                        tuple(map_scores[candidate_index][opponent_index])
+                        if opponent_index in candidate_opponents[candidate_index]
+                        else None
+                        for opponent_index in range(len(self.opponents))
+                    )
+                    for candidate_index in range(len(population))
+                ),
                 "outcomes": tuple(
                     tuple(
                         tuple(map_outcomes[candidate_index][opponent_index])
@@ -499,6 +508,136 @@ class ConvLSTMProblem(NEProblem):
                 "worst": min(scores) if scores else None,
             }
             for name, scores in values.items()
+        }
+
+    def summarize_generation_map_metrics(self, opponent_names):
+        """Summarize evaluated outcomes and behaviors by map and opponent."""
+        opponent_names = list(opponent_names)
+        if len(opponent_names) != len(self.opponents):
+            raise ValueError("opponent_names must match the configured opponents")
+
+        rows_by_map_opponent = {
+            (map_index, opponent_index): []
+            for map_index in range(len(self.map_paths))
+            for opponent_index in range(len(self.opponents))
+        }
+        for record in self._generation_outcome_records:
+            for candidate_index, opponent_indices in enumerate(
+                record["candidate_opponents"]
+            ):
+                for opponent_index in opponent_indices:
+                    for map_index in range(len(self.map_paths)):
+                        scores = record["map_scores"][candidate_index][
+                            opponent_index
+                        ][map_index]
+                        outcome = record["outcomes"][candidate_index][
+                            opponent_index
+                        ][map_index]
+                        if scores is None or outcome is None:
+                            raise RuntimeError(
+                                "map-level evaluation data is incomplete"
+                            )
+                        rows_by_map_opponent[(map_index, opponent_index)].append(
+                            (scores, outcome)
+                        )
+
+        maps = {}
+        opponents = {
+            name: {"by_map": {}, "overall_rows": []}
+            for name in opponent_names
+        }
+        overall_rows = []
+        for map_index, map_path in enumerate(self.map_paths):
+            by_opponent = {}
+            map_rows = []
+            for opponent_index, opponent_name in enumerate(opponent_names):
+                rows = rows_by_map_opponent[(map_index, opponent_index)]
+                by_opponent[opponent_name] = self._summarize_map_rows(rows)
+                map_rows.extend(rows)
+                opponents[opponent_name]["by_map"][map_path] = (
+                    self._summarize_map_rows(rows)
+                )
+                opponents[opponent_name]["overall_rows"].extend(rows)
+            maps[map_path] = {
+                "overall": self._summarize_map_rows(map_rows),
+                "by_opponent": by_opponent,
+            }
+            overall_rows.extend(map_rows)
+
+        opponent_summaries = {
+            name: {
+                "overall": self._summarize_map_rows(data["overall_rows"]),
+                "by_map": data["by_map"],
+            }
+            for name, data in opponents.items()
+        }
+        return {
+            "map_paths": list(self.map_paths),
+            "descriptor_names": [
+                metric.name for metric in self.diversity_evaluator.metrics
+            ],
+            "overall": self._summarize_map_rows(overall_rows),
+            "by_map": maps,
+            "by_opponent": opponent_summaries,
+        }
+
+    def _summarize_map_rows(self, rows):
+        metric_names = [
+            metric.name for metric in self.diversity_evaluator.metrics
+        ]
+        wins = sum(outcome == 1 for _, outcome in rows)
+        draws = sum(outcome == 0 for _, outcome in rows)
+        losses = sum(outcome == -1 for _, outcome in rows)
+        outcome_summary = {
+            "wins": wins,
+            "draws": draws,
+            "losses": losses,
+            "matches": len(rows),
+            "win_rate": wins / len(rows) if rows else None,
+            "draw_rate": draws / len(rows) if rows else None,
+            "loss_rate": losses / len(rows) if rows else None,
+        }
+        if not rows:
+            return {
+                "outcomes": outcome_summary,
+                "fitness": {"count": 0, "mean": None, "best": None, "worst": None},
+                "descriptor_statistics": None,
+            }
+
+        score_values = np.asarray([scores for scores, _ in rows], dtype=np.float64)
+        descriptors = score_values[:, :-1]
+        fitness = score_values[:, -1]
+        if len(descriptors) > 1:
+            distances = np.linalg.norm(
+                descriptors[:, None, :] - descriptors[None, :, :],
+                axis=2,
+            )
+            mean_pairwise_distance = float(
+                distances[np.triu_indices(len(descriptors), k=1)].mean()
+            )
+        else:
+            mean_pairwise_distance = 0.0
+        descriptor_statistics = {
+            "mean_pairwise_distance": mean_pairwise_distance,
+            "per_metric": {
+                metric_name: {
+                    "mean": float(descriptors[:, index].mean()),
+                    "std": float(descriptors[:, index].std()),
+                    "min": float(descriptors[:, index].min()),
+                    "max": float(descriptors[:, index].max()),
+                }
+                for index, metric_name in enumerate(metric_names)
+            },
+        }
+        return {
+            "outcomes": outcome_summary,
+            "fitness": {
+                "count": len(fitness),
+                "mean": float(fitness.mean()),
+                "best": float(fitness.max()),
+                "worst": float(fitness.min()),
+            },
+            "descriptor_statistics": descriptor_statistics,
         }
 
     def evaluate(self, population):

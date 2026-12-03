@@ -37,7 +37,14 @@ Useful training options include:
     --archive-generations DIRECTORY
         Save each generation's full population as a separate resumable checkpoint.
     --log-file PATH
-        Append generation summaries, including per-opponent W/D/L totals, as JSON Lines.
+        Append generation summaries, including opponent outcomes, descriptor
+        statistics, and descriptor-space coverage, as JSON Lines.
+    --seed N
+        Seed the run's Python, NumPy, and Torch random generators. New runs
+        choose and report a seed automatically when this option is omitted.
+    --coverage-bins N
+        Use N uniform bins per descriptor when reporting occupied-cell coverage
+        (default 3; descriptor scores currently range from -1 to 1).
     --resume
         Resume from the checkpoint supplied by --checkpoint.
     --comparison-count N
@@ -58,6 +65,59 @@ Useful training options include:
         generation.
     --skip-comparison-videos
         Run final comparisons and save JSON without capturing GIFs.
+
+To reconstruct coverage from one run's saved generations without replaying games:
+
+    python -m neuroevolution_dns.archive_analysis \
+        --log-file runs/dns.jsonl \
+        --archive-generations runs/dns/generations \
+        --start-generation 1 \
+        --end-generation 20 \
+        --charts-dir runs/dns/charts \
+        --output runs/dns/archive-analysis.json
+
+The analysis reports per-generation and global descriptor statistics, including
+mean pairwise distance as a percentage of the theoretical descriptor-space
+diagonal (an upper bound based on declared ranges; unreachable corners can make
+the percentage conservative). New generation logs also include map- and
+opponent-specific W/D/L, fitness, and descriptor summaries. Older logs do not
+have those full-population map statistics; a matching comparison JSON can still
+provide map outcomes and descriptor profiles for its selected candidates.
+Candidate-level outcomes and interesting-candidate rankings use a matching
+comparison JSON (automatically read from beside the log when present), since
+archived generation checkpoints do not contain individual W/D/L records. The
+rankings include best overall win rate, strongest results against the archive's
+hardest opponents, generation-relative behavioral outliers, and a balanced
+hard-opponent/diversity score. Descriptor outliers use a configurable
+two-standard-deviation threshold, which is an effect-size heuristic rather than
+a statistical significance test.
+
+`--charts-dir` creates PNG training-trend charts and 2D descriptor projections
+(the two most variable axes with grid bins, plus a continuous PCA view), along
+with map difficulty/diversity and opponent-by-map win-rate charts when map data
+is available. It also creates a fitness-colored scatter chart for every unique
+descriptor pair by default. Use `--descriptor-pairs METRIC_X:METRIC_Y ...` to
+select specific pairs, for example:
+
+    --charts-dir runs/dns/charts \
+    --descriptor-pairs WorkersVsCombatants:NumberOfBarracks
+
+The pair names must match the logged descriptor names exactly. JSON remains the
+canonical output; the charts are quick visual summaries.
+`--generate-videos DIRECTORY` reruns selected interesting candidates and records
+GIFs; by default it tries candidate-ranked maps against the hardest fixed
+opponents (excluding sampled self-play). `--video-win-attempts N` caps retries
+per candidate/opponent and stops at the first win; the resulting
+`video_attempts.json` distinguishes a found win from an exhausted attempt limit.
+These win-seeking retries are illustrative, not an unbiased win-rate estimate.
+Use `--video-opponents` and `--video-maps` to change targets, and
+`--video-candidate-limit` to cap the number of controllers. For human browsing,
+keep JSON as the source of truth and use the PNG charts for quick trends; a
+small static HTML report with filterable candidate/map tables and links to GIFs
+is a low-dependency next step if interactive exploration is needed. The global
+archive statistics count repeated survivor snapshots repeatedly. Uniform grid
+bins use each metric's declared [-1, 1] range; verify bounds and bin boundaries
+against another implementation before comparing coverage percentages.
 
 For example:
 

@@ -51,11 +51,19 @@ class CheckpointTests(unittest.TestCase):
                 opponents=["lightRushAI"],
                 training_config=config,
                 map_paths=["maps/test.xml", "maps/test_2.xml"],
+                run_metadata={
+                    "seed": 17,
+                    "descriptors": [
+                        {"name": "Behavior", "min": -1.0, "max": 1.0}
+                    ],
+                    "coverage_bins": 3,
+                },
             )
             checkpoint = load_best(path)
 
-        self.assertEqual(checkpoint["format_version"], 12)
+        self.assertEqual(checkpoint["format_version"], 13)
         self.assertEqual(checkpoint["training_config"], config)
+        self.assertEqual(checkpoint["run_metadata"]["seed"], 17)
         self.assertEqual(checkpoint["hidden_dim"], 24)
         self.assertEqual(
             checkpoint["map_paths"],
@@ -64,6 +72,8 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(checkpoint["generation"], 3)
         self.assertEqual(checkpoint["population_buckets"], [0])
         self.assertIn("torch_rng_state", checkpoint)
+        self.assertIn("python_rng_state", checkpoint)
+        self.assertIn("numpy_rng_state", checkpoint)
 
     def test_generation_archive_keeps_a_resumable_checkpoint_per_generation(self):
         class Population:

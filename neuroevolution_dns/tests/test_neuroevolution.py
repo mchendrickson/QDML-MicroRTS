@@ -417,6 +417,31 @@ class ConvLSTMProblemTests(unittest.TestCase):
             outcomes["hard"]["best_wdl"],
             {"wins": 0, "draws": 1, "losses": 1},
         )
+        map_analysis = problem.summarize_generation_map_metrics(["easy", "hard"])
+        self.assertEqual(
+            map_analysis["by_map"]["small.xml"]["overall"]["outcomes"],
+            {
+                "wins": 1,
+                "draws": 0,
+                "losses": 1,
+                "matches": 2,
+                "win_rate": 0.5,
+                "draw_rate": 0.0,
+                "loss_rate": 0.5,
+            },
+        )
+        self.assertEqual(
+            map_analysis["by_map"]["small.xml"]["overall"][
+                "descriptor_statistics"
+            ]["per_metric"]["MapMetric"]["mean"],
+            0.0,
+        )
+        self.assertEqual(
+            map_analysis["by_opponent"]["easy"]["overall"]["outcomes"][
+                "draws"
+            ],
+            1,
+        )
 
         evaluator.matchups.clear()
         problem.reset_generation_outcomes()
