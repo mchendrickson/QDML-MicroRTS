@@ -22,7 +22,7 @@ Run from the repository root:
 ```
 
 To log to [Weights & Biases](https://wandb.ai) instead, run `.venv/bin/wandb login` once, then add
-`--logger wandb` (and optionally `--wandb-project`, default `pcgrl`, and `--wandb-entity`). The run's settings become the wandb config, the run is tagged with its representation,
+`--logger wandb` (and optionally `--wandb-project`, default `pcgrl`, and `--wandb-entity`). The run's settings become the wandb config, the run is tagged with its algorithm (`ppo` or `dqn`) and representation,
 and `archive_by_evals/` metrics are plotted against `evaluations`.
 
 Smoke test (about 15 s):
@@ -47,7 +47,7 @@ get more evaluations from the same edit steps. To stop after edit steps instead:
 .venv/bin/python -m pcgrl.ppo --total-evaluations none --total-timesteps 50000
 ```
 
-Each run writes to `runs/<exp-name>__<representation>__<seed>__<time>/`:
+Each run writes to `runs/<exp-name>__<algorithm>__<representation>__<seed>__<time>/`:
 - TensorBoard logs, or with `--logger wandb` the local wandb files (`wandb/`);
 - `args.json`, every setting the run used;
 - `evaluations.pkl`, every evaluated structure with its `EvalResult`, in order. `Archive.from_evaluations` rebuilds
@@ -162,7 +162,7 @@ features or Intent fields belong in `agents/controller_agent.py` and are shared 
 | `--reps`, `--max-steps` | 1, 1000 | Games per (map, opponent), and the step limit per game. |
 | `--min-win-rate` | none | none = elites are compared by win rate. A value is the win rate needed to enter the archive; above it, elites are compared by centrality. |
 | `--target-win-rate` | none | Make fitness peak at this win rate instead of the maximum (only with `--min-win-rate none`). |
-| `--bins`, `--random-init`, `--max-edits` | 5, 20, 32 | Bins per descriptor (odd; see below), random seeds, and edits per episode. |
+| `--bins`, `--random-init`, `--max-edits` | 3, 20, 32 | Bins per descriptor (odd; see below), random seeds, and edits per episode. |
 | `--num-envs`, `--num-workers` | 4, CPU cores | Parallel generator episodes, and processes playing games (each game is a separate task; 0 = play in the main process). |
 | `--total-evaluations`, `--snapshots` | 20000, 10 | Stop after this many structures have been evaluated (seeds included; `none` = use `--total-timesteps`), and how many archive snapshots to save over that budget. |
 | `--total-timesteps`, `--num-steps` | 50000, 2·max-edits | Total edit steps (only with `--total-evaluations none`) and the rollout length. |
@@ -185,9 +185,9 @@ features or Intent fields belong in `agents/controller_agent.py` and are shared 
   so the JVM doesn't hang at exit.
 - **Evaluation blocks.** Envs that finish on the same step are evaluated as one parallel batch, and the rest wait.
 - **The archive is 4D.** It has one dimension per diversity metric: `HeavyVsLight`, `RangedVsMelee`,
-  `WorkersVsCombatants` and `EarlyEconomyVsLateEconomy` (`Evaluator(metrics=...)` changes them). With `--bins 5`
-  that is 5⁴ = 625 cells.
-- **Bin centres include −1, 0 and 1.** Centres are evenly spaced from −1 to 1 (with 5 bins: −1, −0.5, 0, 0.5, 1), so
+  `WorkersVsCombatants` and `EarlyEconomyVsLateEconomy` (`Evaluator(metrics=...)` changes them). With `--bins 3`
+  that is 3⁴ = 81 cells.
+- **Bin centres include −1, 0 and 1.** Centres are evenly spaced from −1 to 1 (with 3 bins: −1, 0, 1), so
   pure styles (a metric at exactly ±1) and "neither, or balanced" (exactly 0) sit at a cell centre rather than on a
   cell edge, where the centrality rule would penalise them. The two outer bins are half as wide inside [−1, 1].
   `--bins` must be odd so that 0 is a centre.

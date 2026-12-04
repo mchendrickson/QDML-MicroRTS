@@ -11,7 +11,7 @@ cd "$(dirname "$0")/.."
 failed=()
 for seed in $(seq 0 9); do
     echo "=== seed $seed ==="
-    uv run python -m pcgrl.train --logger wandb --seed "$seed" "$@" || failed+=("$seed")
+    uv run python -m pcgrl.ppo --logger wandb --seed "$seed" "$@" || failed+=("$seed")
 done
 
 if [ ${#failed[@]} -gt 0 ]; then

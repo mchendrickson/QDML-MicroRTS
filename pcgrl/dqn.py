@@ -27,10 +27,10 @@ import torch.optim as optim
 import yaml
 from gym_microrts import microrts_ai
 
-from pcgrl.archive import Archive
-from pcgrl.evaluate import DEFAULT_MAPS, EvaluatorPool
+from pcgrl.evaluate import DEFAULT_MAPS
 from pcgrl.pcgrl_env import ControllerGenVecEnv
-from pcgrl.common import REPRESENTATIONS, load_representation, log_archive, make_writer, optional_float, optional_int
+from pcgrl.common import (ARCHIVE_HELP, REPRESENTATIONS, check_archive_args, load_representation, log_archive,
+                          make_archive, make_writer, optional_float, optional_int)
 
 
 def parse_args():
@@ -72,6 +72,7 @@ def parse_args():
                              "--min-win-rate none)")
 
     # MAP-Elites and the generator env
+    parser.add_argument("--archive", choices=["pcgrl", "neuro"], default="pcgrl", help=ARCHIVE_HELP)
     parser.add_argument("--bins", type=int, default=3,
                         help="Archive bins per descriptor; odd, so that bin centres include -1, 0 and 1")
     parser.add_argument("--random-init", type=int, default=20, help="Random structures to seed the archive with (R_M)")
@@ -130,8 +131,7 @@ def parse_args():
         parser.error("--target-win-rate only applies with --min-win-rate none")
     if args.min_win_rate is not None and not 0 < args.min_win_rate <= 1:
         parser.error("--min-win-rate must be in (0, 1]")
-    if args.bins < 3 or args.bins % 2 == 0:
-        parser.error("--bins must be odd and at least 3")
+    check_archive_args(parser, args)
     if args.maps_per_eval is not None and not 1 <= args.maps_per_eval <= len(args.maps):
         parser.error(f"--maps-per-eval must be between 1 and the number of maps ({len(args.maps)}), or none")
     if args.num_workers is None:
@@ -147,6 +147,7 @@ def parse_args():
         args.generator = paths.get(args.representation, args.representation.rpartition(":")[2])
     else:
         parser.error(f"--representation must be one of {', '.join(REPRESENTATIONS)} or module:Class")
+    args.algorithm = "dqn"  # Names the trainer in the run name, args.json and wandb config and tags
     return args
 
 
@@ -209,7 +210,7 @@ class ReplayBuffer:
 
 def main():
     args = parse_args()
-    run_name = f"{args.exp_name}__{args.generator}__{args.seed}__{int(time.time())}"
+    run_name = f"{args.exp_name}__{args.algorithm}__{args.generator}__{args.seed}__{int(time.time())}"
     run_dir = os.path.join(args.runs_dir, run_name)
     writer = make_writer(args, run_name, run_dir)
     writer.add_text("hyperparameters",
@@ -227,8 +228,7 @@ def main():
     evaluator_kwargs = dict(opponents=[getattr(microrts_ai, name) for name in args.opponents], map_paths=args.maps,
                             reps=args.reps, max_steps=args.max_steps, target_win_rate=args.target_win_rate,
                             maps_per_eval=args.maps_per_eval, seed=args.seed)
-    evaluator = EvaluatorPool(representation, evaluator_kwargs, num_workers=args.num_workers)
-    archive = Archive(evaluator.num_metrics, bins_per_dim=args.bins, min_win_rate=args.min_win_rate)
+    evaluator, archive = make_archive(args, representation, evaluator_kwargs)
     archive_path = os.path.join(run_dir, "archive.pkl")
 
     def save_evaluations():
