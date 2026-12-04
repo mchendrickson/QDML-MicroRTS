@@ -84,17 +84,40 @@ class GameRecorder:
 
 
 class FrameRecorder:
-    """Pass to play(recorder=...) to keep a frame of the board after every step, then save() them as a GIF."""
-    SIZE = 640  # Frames are kept at this width and height (the game renders 640x640) to limit memory and file size
+    """Pass to play(recorder=...) to keep a frame of the board after every step, then save() them as a GIF.
+
+    Frames are drawn by a game panel of the recorder's own that is never shown, rather than by client.render(True).
+    That method paints the game window from this thread while Swing may be repainting the same window, and both share
+    one back buffer, so some frames came out blank or half drawn and the GIF flickered.
+    """
+    SIZE = 640  # Frames are drawn at this width and height, like the game window
+    END_HOLD_MS = 2000  # How long the GIF shows the last frame before it loops back to the start
 
     def __init__(self):
         self.frames = []
+        self.panel = None  # The game panel frames are drawn with, made on the first frame (the JVM is running by then)
+        self.time = -1  # Game time of the last frame kept
 
     def _grab(self, client):
-        raw = np.array(client.render(True))  # The rendered game as 640x640 BGR bytes
+        gs = game_state(client)
+        if gs.getTime() < self.time:  # The env resets itself in the step that ends a game: don't keep the new board
+            return
+        self.time = gs.getTime()
+        if self.panel is None:
+            from gui import PhysicalGameStatePanel  # Java classes; importable once the env has started the JVM
+            from java.awt.image import BufferedImage
+            self.panel = PhysicalGameStatePanel(gs, None, client.renderTheme)  # Same colours as render()
+            self.panel.setSize(self.SIZE, self.SIZE)
+            self.image = BufferedImage(self.SIZE, self.SIZE, BufferedImage.TYPE_3BYTE_BGR)
+        self.panel.setStateCloning(gs)  # Draw a copy, so the game can't change under the drawing
+        graphics = self.image.createGraphics()
+        # Java's print() (print_ in Python, where print is a keyword) draws straight into the image, without Swing's
+        # shared back buffer
+        self.panel.print_(graphics)
+        graphics.dispose()
+        raw = np.array(self.image.getRaster().getDataBuffer().getData())  # 640x640 BGR bytes
         b, g, r = Image.frombytes("RGB", (self.SIZE, self.SIZE), raw).split()
-        frame = Image.merge("RGB", (r, g, b)).resize((self.SIZE, self.SIZE))
-        self.frames.append(frame.quantize())  # Palette images take a third of the memory
+        self.frames.append(Image.merge("RGB", (r, g, b)).quantize())  # Palette images take a third of the memory
 
     def before_step(self, client):
         if not self.frames:  # Also keep the board before the first move
@@ -104,4 +127,5 @@ class FrameRecorder:
         self._grab(client)
 
     def save(self, path, fps):
-        self.frames[0].save(path, save_all=True, append_images=self.frames[1:], duration=round(1000 / fps), loop=0)
+        durations = [round(1000 / fps)] * (len(self.frames) - 1) + [self.END_HOLD_MS]  # Hold the final board
+        self.frames[0].save(path, save_all=True, append_images=self.frames[1:], duration=durations, loop=0)
