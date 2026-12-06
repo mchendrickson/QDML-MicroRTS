@@ -12,7 +12,7 @@ seed: 1
 torch_deterministic: true
 cuda: true                    # Use the GPU if one is available
 runs_dir: runs                # Where run folders are written
-logger: tensorboard           # Where metrics are logged: tensorboard or wandb
+logger: wandb           # Where metrics are logged: tensorboard or wandb
 wandb_project: pcgrl          # wandb project (with logger: wandb)
 wandb_entity: null            # wandb team or user (null = your default entity)
 representation: fsm           # fsm or utility, or a Representation subclass as module:Class
@@ -45,6 +45,7 @@ min_win_rate: null            # null = elites are compared by win rate. A value 
 target_win_rate: null         # Make fitness peak at this win rate (only with min_win_rate: null)
 
 # MAP-Elites and the generator env
+archive: neuro                # neuro = the NeuroEvolution branch archive: every metric, 3**5 = 243 cells (pcgrl = 4 metrics, 81)
 bins: 3                       # Archive bins per descriptor; odd, so bin centres include -1, 0 and 1
 random_init: 20               # Random structures to seed the archive with (R_M)
 max_edits: 32                 # Edit actions allowed per episode
