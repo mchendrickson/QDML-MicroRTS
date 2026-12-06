@@ -25,9 +25,8 @@ import torch.optim as optim
 import yaml
 from gym_microrts import microrts_ai
 
-from pcgrl.common import (ARCHIVE_HELP, REPRESENTATIONS, check_archive_args, load_representation, log_archive,
-                          make_archive, make_writer, optional_float, optional_int)
-from pcgrl.evaluate import DEFAULT_MAPS
+from pcgrl.common import (ARCHIVE_HELP, REPRESENTATIONS, add_map_args, check_archive_args, load_representation, log_archive,
+                          make_archive, make_run_name, make_writer, optional_float, optional_int, resolve_map_args)
 from pcgrl.generator import Generator
 from pcgrl.pcgrl_env import ControllerGenVecEnv
 
@@ -54,15 +53,13 @@ def parse_args():
     parser.add_argument("--num-workers", type=int, default=None,
                         help="Processes playing games in parallel (default: one per CPU core; 0 = play in this "
                              "process)")
-    parser.add_argument("--maps", nargs="+", default=list(DEFAULT_MAPS),
-                        help="Maps every structure plays (default: basesWorkers8x8 and its variants B-J)")
+    add_map_args(parser)
     parser.add_argument("--opponents", nargs="+", default=["lightRushAI"],
                         help="microrts_ai bot names every structure plays against")
     parser.add_argument("--maps-per-eval", type=optional_int, default=1,
                         help="Maps drawn at random for each structure, where it plays every opponent (none = every "
                              "map)")
     parser.add_argument("--reps", type=int, default=1, help="Games per (map, opponent)")
-    parser.add_argument("--max-steps", type=int, default=1000, help="Step limit per game")
     parser.add_argument("--min-win-rate", type=optional_float, default=None,
                         help="Win rate a controller needs to enter the archive; above it, elites are compared by how "
                              "central they are in their cell, not by strength (default none = compare by win rate)")
@@ -120,6 +117,7 @@ def parse_args():
     if args.min_win_rate is not None and not 0 < args.min_win_rate <= 1:
         parser.error("--min-win-rate must be in (0, 1]")
     check_archive_args(parser, args)
+    resolve_map_args(args)
     if args.maps_per_eval is not None and not 1 <= args.maps_per_eval <= len(args.maps):
         parser.error(f"--maps-per-eval must be between 1 and the number of maps ({len(args.maps)}), or none")
     if args.num_workers is None:
@@ -139,7 +137,7 @@ def parse_args():
 
 def main():
     args = parse_args()
-    run_name = f"{args.exp_name}__{args.algorithm}__{args.generator}__{args.seed}__{int(time.time())}"
+    run_name = make_run_name(args)
     run_dir = os.path.join(args.runs_dir, run_name)
     writer = make_writer(args, run_name, run_dir)
     writer.add_text("hyperparameters",

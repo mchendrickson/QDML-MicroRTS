@@ -2,6 +2,7 @@
 #
 #   .venv/bin/python -m pcgrl.dqn --config pcgrl/configs/dqn.yaml
 #   .venv/bin/python -m pcgrl.dqn --config pcgrl/configs/dqn.yaml --seed 2   # flags override the file
+#   .venv/bin/python -m pcgrl.dqn --config pcgrl/configs/dqn.yaml --map-size 16   # the 16x16 maps
 #
 # Keys are the flag names with "_" for "-" (as in a run's args.json). Leave a key out to use its default from
 # `python -m pcgrl.dqn --help`. null = unset. These values match those defaults.
@@ -19,18 +20,8 @@ representation: fsm           # fsm or utility, or a Representation subclass as 
 
 # Evaluation (EvaluateIndividual): every structure plays every opponent on maps_per_eval random maps, reps times
 num_workers: null             # Processes playing games in parallel (null = one per CPU core; 0 = main process)
-maps:                         # basesWorkers8x8 and variants B-J (A is identical to basesWorkers8x8)
-  - maps/8x8/basesWorkers8x8.xml
-  - maps/8x8/basesWorkers8x8B.xml
-  - maps/8x8/basesWorkers8x8C.xml
-  - maps/8x8/basesWorkers8x8D.xml
-  - maps/8x8/basesWorkers8x8E.xml
-  - maps/8x8/basesWorkers8x8F.xml
-  - maps/8x8/basesWorkers8x8G.xml
-  - maps/8x8/basesWorkers8x8H.xml
-  - maps/8x8/basesWorkers8x8I.xml
-  - maps/8x8/basesWorkers8x8J.xml
-  - maps/8x8/basesWorkers8x8Obstacle.xml
+map_size: 8                   # 8: basesWorkers8x8 and variants B-J and Obstacle. 16: basesWorkers16x16 and B-K
+maps: null                    # A list of map files overrides map_size's set (null = use it)
 opponents:                    # microrts_ai bot names
   - lightRushAI
   - POHeavyRush
@@ -39,7 +30,7 @@ opponents:                    # microrts_ai bot names
   - coacAI
 maps_per_eval: 1              # Maps drawn at random for each structure (null = every map)
 reps: 1                       # Games per (map, opponent); games against a bot are deterministic, so keep 1
-max_steps: 1000               # Step limit per game
+max_steps: null               # Step limit per game (null = 1000 with map_size 8, 2000 with map_size 16)
 min_win_rate: null            # null = elites are compared by win rate. A value (e.g. 0.5) is the win rate needed to
                               # enter the archive; above it elites are compared by how central they are in their cell
 target_win_rate: null         # Make fitness peak at this win rate (only with min_win_rate: null)

@@ -47,7 +47,7 @@ get more evaluations from the same edit steps. To stop after edit steps instead:
 .venv/bin/python -m pcgrl.ppo --total-evaluations none --total-timesteps 50000
 ```
 
-Each run writes to `runs/<exp-name>__<algorithm>__<representation>__<seed>__<time>/`:
+Each run writes to `runs/<exp-name>__<algorithm>__<representation>__<map-size>__<seed>__<time>/`:
 - TensorBoard logs, or with `--logger wandb` the local wandb files (`wandb/`);
 - `args.json`, every setting the run used;
 - `evaluations.pkl`, every evaluated structure with its `EvalResult`, in order. `Archive.from_evaluations` rebuilds
@@ -156,10 +156,12 @@ features or Intent fields belong in `agents/controller_agent.py` and are shared 
 | Flag | Default | Meaning |
 |---|---|---|
 | `--representation` | `fsm` | What to build: `fsm`, `utility`, or `module:Class`. |
-| `--maps` | `basesWorkers8x8` and variants B–J | Maps to draw from. Variant A is left out because it is identical to `basesWorkers8x8`. |
+| `--map-size` | 8 | `8`: `basesWorkers8x8`, variants B–J and `basesWorkers8x8Obstacle`, 1000 steps per game (variant A is left out because it is identical to `basesWorkers8x8`). `16`: `basesWorkers16x16` and variants B–K, 2000 steps per game. The size is also in the run name and a wandb tag. |
+| `--maps` | the `--map-size` set | Maps to draw from, in place of the `--map-size` set. |
 | `--maps-per-eval` | 1 | Maps drawn at random for each structure; it plays every opponent on each (1 map × 1 opponent = 1 game by default). `none` = every map. |
 | `--opponents` | `lightRushAI` | `microrts_ai` bots to play against. |
-| `--reps`, `--max-steps` | 1, 1000 | Games per (map, opponent), and the step limit per game. |
+| `--reps`, `--max-steps` | 1, by `--map-size` | Games per (map, opponent), and the step limit per game (default 1000 on 8x8, 2000 on 16x16). |
+| `--archive` | `neuro` | `neuro`: the GridNet-NeuroEvolution-Map-Elites branch archive, equal bins over all 5 metrics (3⁵ = 243 cells with `--bins 3`), fitness the mean game fitness. `pcgrl`: 4 metrics with bins centred on −1, 0 and 1 (81 cells), fitness the win rate. |
 | `--min-win-rate` | none | none = elites are compared by win rate. A value is the win rate needed to enter the archive; above it, elites are compared by centrality. |
 | `--target-win-rate` | none | Make fitness peak at this win rate instead of the maximum (only with `--min-win-rate none`). |
 | `--bins`, `--random-init`, `--max-edits` | 3, 20, 32 | Bins per descriptor (odd; see below), random seeds, and edits per episode. |
@@ -184,9 +186,9 @@ features or Intent fields belong in `agents/controller_agent.py` and are shared 
 - **One JVM per process.** Games run in spawn-context worker processes. On macOS the script ends with `os._exit(0)`
   so the JVM doesn't hang at exit.
 - **Evaluation blocks.** Envs that finish on the same step are evaluated as one parallel batch, and the rest wait.
-- **The archive is 4D.** It has one dimension per diversity metric: `HeavyVsLight`, `RangedVsMelee`,
-  `WorkersVsCombatants` and `EarlyEconomyVsLateEconomy` (`Evaluator(metrics=...)` changes them). With `--bins 3`
-  that is 3⁴ = 81 cells.
+- **The archive is 5D.** `--archive neuro` has one dimension per metric in `diversity/diversity_metrics.py`:
+  `HeavyVsLight`, `RangedVsMelee`, `WorkersVsCombatants`, `EarlyEconomyVsLateEconomy` and `NumberOfBarracks`. With
+  `--bins 3` that is 3⁵ = 243 cells. `--archive pcgrl` leaves out `NumberOfBarracks`: 3⁴ = 81 cells.
 - **Bin centres include −1, 0 and 1.** Centres are evenly spaced from −1 to 1 (with 3 bins: −1, 0, 1), so
   pure styles (a metric at exactly ±1) and "neither, or balanced" (exactly 0) sit at a cell centre rather than on a
   cell edge, where the centrality rule would penalise them. The two outer bins are half as wide inside [−1, 1].

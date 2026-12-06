@@ -2,12 +2,21 @@
 and logging to TensorBoard or wandb."""
 import importlib
 import os
+import time
 
 from torch.utils.tensorboard import SummaryWriter
 
 from diversity import diversity_metrics
 from pcgrl.archive import Archive, NeuroArchive
 from pcgrl.evaluate import EvaluatorPool
+
+# --map-size: the maps every structure plays and the step limit per game (16x16 games run longer than 8x8). The 8x8
+# set leaves out variant A, which is identical to basesWorkers8x8
+MAP_SETS = {
+    8: [f"maps/8x8/basesWorkers8x8{variant}.xml" for variant in ("", *"BCDEFGHIJ", "Obstacle")],
+    16: [f"maps/16x16/basesWorkers16x16{variant}.xml" for variant in ("", *"BCDEFGHIJK")],
+}
+MAP_MAX_STEPS = {8: 1000, 16: 2000}
 
 # The built-in representations, by short --representation name
 REPRESENTATIONS = {
@@ -19,6 +28,31 @@ REPRESENTATIONS = {
 ARCHIVE_HELP = ("pcgrl: bins centred on -1, 0 and 1 over 4 metrics, fitness from win rate. neuro: the "
                 "GridNet-NeuroEvolution-Map-Elites branch's MAP-Elites, equal bins over every metric in "
                 "diversity/diversity_metrics.py, fitness the mean game_fitness")
+
+
+def add_map_args(parser):
+    """--map-size, and --maps and --max-steps to override the map set and step limit it picks."""
+    parser.add_argument("--map-size", type=int, choices=sorted(MAP_SETS), default=8,
+                        help="8: basesWorkers8x8 and variants B-J and Obstacle, 1000 steps per game. 16: "
+                             "basesWorkers16x16 and variants B-K, 2000 steps per game")
+    parser.add_argument("--maps", nargs="+", default=None,
+                        help="Maps every structure plays (default: the --map-size set)")
+    parser.add_argument("--max-steps", type=optional_int, default=None,
+                        help="Step limit per game (default: 1000 with --map-size 8, 2000 with --map-size 16)")
+
+
+def resolve_map_args(args):
+    """Fill in --maps and --max-steps from --map-size where they weren't given."""
+    if args.maps is None:
+        args.maps = list(MAP_SETS[args.map_size])
+    if args.max_steps is None:
+        args.max_steps = MAP_MAX_STEPS[args.map_size]
+
+
+def make_run_name(args):
+    """The run folder and wandb run name."""
+    return (f"{args.exp_name}__{args.algorithm}__{args.generator}__{args.map_size}x{args.map_size}__{args.seed}__"
+            f"{int(time.time())}")
 
 
 def check_archive_args(parser, args):
@@ -66,7 +100,7 @@ class WandbWriter:
         import wandb
         self.wandb = wandb
         wandb.init(project=args.wandb_project, entity=args.wandb_entity, name=run_name, dir=run_dir,
-                   config=vars(args), tags=[args.algorithm, args.generator])
+                   config=vars(args), tags=[args.algorithm, args.generator, f"{args.map_size}x{args.map_size}"])
         wandb.define_metric("global_step")
         wandb.define_metric("evaluations")
         wandb.define_metric("archive_by_evals/*", step_metric="evaluations")
