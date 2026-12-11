@@ -765,6 +765,10 @@ def main():
             map_analysis = problem.summarize_generation_map_metrics(
                 opponent_names
             )
+            candidate_evaluations = problem.summarize_population_candidates(
+                searcher.population,
+                opponent_names,
+            )
             record = {
                 "generation": generation,
                 "elapsed_seconds": elapsed,
@@ -772,6 +776,7 @@ def main():
                 "opponent_fitness": per_opponent_fitness,
                 "opponent_outcomes": opponent_outcomes,
                 "map_analysis": map_analysis,
+                "candidate_evaluations": candidate_evaluations,
                 "run_metadata": run_metadata,
                 **diversity,
             }
@@ -851,6 +856,77 @@ def main():
                     f"novelty={novelty_text}; values=[{values_text}]"
                 )
                 print(f"  descriptor population: {spread_text}")
+                candidates_with_matches = [
+                    candidate
+                    for candidate in candidate_evaluations
+                    if candidate["outcomes"]["matches"]
+                ]
+                most_winning = (
+                    max(
+                        candidates_with_matches,
+                        key=lambda candidate: (
+                            candidate["outcomes"]["win_rate"],
+                            candidate["fitness"],
+                        ),
+                    )
+                    if candidates_with_matches
+                    else None
+                )
+                most_diverse_candidate = (
+                    max(
+                        candidate_evaluations,
+                        key=lambda candidate: (
+                            candidate["mean_distance_to_population"],
+                            candidate["outcomes"]["win_rate"]
+                            if candidate["outcomes"]["win_rate"] is not None
+                            else -1.0,
+                            candidate["fitness"],
+                        ),
+                    )
+                    if candidate_evaluations
+                    else None
+                )
+
+                def print_candidate_highlight(label, candidate, extra):
+                    if candidate is None:
+                        print(f"  {label}: unavailable")
+                        return
+                    outcomes = candidate["outcomes"]
+                    descriptor_values = ", ".join(
+                        f"{name}={value:+.2f}"
+                        for name, value in candidate["descriptors"].items()
+                    )
+                    win_rate = outcomes["win_rate"]
+                    win_rate_text = (
+                        f"{win_rate:.3f}" if win_rate is not None else "n/a"
+                    )
+                    print(
+                        f"  {label}: candidate={candidate['candidate_index']} "
+                        f"fitness={candidate['fitness']:.3f} "
+                        f"W-D-L={outcomes['wins']}-{outcomes['draws']}-"
+                        f"{outcomes['losses']}/{outcomes['matches']} "
+                        f"win_rate={win_rate_text} "
+                        f"{extra}; descriptors=[{descriptor_values}]"
+                    )
+
+                print_candidate_highlight(
+                    "most-winning candidate",
+                    most_winning,
+                    f"mean_distance="
+                    f"{most_winning['mean_distance_to_population']:.3f}"
+                    if most_winning is not None
+                    else "",
+                )
+                print_candidate_highlight(
+                    "most-diverse candidate",
+                    most_diverse_candidate,
+                    (
+                        f"mean_distance="
+                        f"{most_diverse_candidate['mean_distance_to_population']:.3f}"
+                    )
+                    if most_diverse_candidate is not None
+                    else "",
+                )
                 for opponent_name in opponent_names:
                     outcome = opponent_outcomes[opponent_name]
                     best = outcome["best_wdl"]

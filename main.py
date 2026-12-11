@@ -10,7 +10,7 @@ from gym_microrts import microrts_ai
 from agents import Agent
 from game import Game, GameConfig
 from diversity import DiversityEvaluator, HeavyVsLight
-from diversity.example_metrics import EarlyEconomyVsLateEconomy, RangedVsMelee, WorkersVsCombatants
+from diversity.diversity_metrics import EarlyEconomyVsLateEconomy, RangedVsMelee, WorkersVsCombatants
 
 from neuroevolution_dns.convlstm_agent import ConvLSTMAgent
 from agents import RandomAgent
@@ -54,14 +54,20 @@ def run_diversity_example():
     # microrts_ai.lightRushAI). play(microrts_ai.lightRushAI, microrts_ai.lightRushAI,
     # step_speed=50)
     import neuroevolution_dns.convlstm_agent
-    config = GameConfig(render=True, verbose=False, max_steps=2)#, step_speed=10)
+    config = GameConfig(render=True, verbose=False, max_steps=10000)#, step_speed=10)
     game = Game(
         # microrts_ai.lightRushAI, 
         neuroevolution_dns.convlstm_agent.ConvLSTMAgent(),
-                microrts_ai.lightRushAI,
+                # microrts_ai.lightRushAI,
+                microrts_ai.coacAI,
+                # microrts_ai.POWorkerRush,
                                                         #  "maps/16x16/basesWorkers16x16.xml", config)
-                                                        "maps/4x4/base4x4.xml", config)
+                                                        # "maps/4x4/base4x4.xml", config)
                                                         # "maps/BroodWar/(2)Benzene.scxA.xml", config)
+                                                        # "maps/BroodWar/(4)BloodBath.scmF.xml", config)
+                                                        # "maps/BWDistantResources32x32.xml", config)
+                                                        # "maps/chambers32x32.xml", config)
+                                                        "maps/DoubleGame24x24.xml", config)
                                                         # "maps/8x8/basesWorkers8x8Obstacle.xml", config)
                                                         # "maps/BWDistantResources32x32.xml", config)
     

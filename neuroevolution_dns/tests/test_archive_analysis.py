@@ -9,6 +9,8 @@ from neuroevolution_dns.archive_analysis import (
     _interesting_candidates,
     _resolve_descriptor_pairs,
     analyze_archive,
+    generate_adjacent_cell_neighbor_chart,
+    generate_flattened_archive_chart,
 )
 from neuroevolution_dns.checkpoint import save_generation_checkpoint
 
@@ -255,6 +257,48 @@ class ArchiveAnalysisTests(unittest.TestCase):
             self.assertTrue(Path(result["charts"]["training_trends"]).exists())
             self.assertTrue(Path(result["charts"]["descriptor_space"]).exists())
             self.assertTrue(Path(result["charts"]["map_analysis"]).exists())
+            self.assertTrue(
+                Path(result["charts"]["candidate_browser"]).exists()
+            )
+            self.assertTrue(
+                Path(result["charts"]["flattened_archive"]["path"]).exists()
+            )
+            self.assertTrue(
+                Path(
+                    result["charts"]["flattened_archive_all_generations"]["path"]
+                ).exists()
+            )
+            self.assertEqual(
+                result["charts"]["flattened_archive_all_generations"][
+                    "candidate_count"
+                ],
+                1,
+            )
+            self.assertEqual(
+                result["charts"]["flattened_archive_all_generations"][
+                    "population_slots"
+                ],
+                4,
+            )
+            self.assertTrue(
+                Path(
+                    result["charts"]["flattened_archive_win_rate"]["path"]
+                ).exists()
+            )
+            self.assertTrue(
+                Path(result["charts"]["map_pairwise_inference"]["path"]).exists()
+            )
+            self.assertTrue(result["charts"]["opponent_strategy"])
+            self.assertTrue(
+                Path(
+                    result["charts"]["opponent_strategy_grid"]["path"]
+                ).exists()
+            )
+            browser = Path(
+                result["charts"]["candidate_browser"]
+            ).read_text(encoding="utf-8")
+            self.assertIn("W-D-L", browser)
+            self.assertIn("--video-candidates", browser)
             self.assertEqual(len(result["charts"]["descriptor_pair_charts"]), 1)
             pair_chart = result["charts"]["descriptor_pair_charts"][0]
             self.assertEqual(pair_chart["metrics"], ["x", "y"])
@@ -269,6 +313,7 @@ class ArchiveAnalysisTests(unittest.TestCase):
                 hard_opponent_count=1,
                 charts_dir=root / "selected-charts",
                 descriptor_pairs=["y:x"],
+                opponent_strategy_combined=True,
             )
             selected_pair_charts = selected_result["charts"][
                 "descriptor_pair_charts"
@@ -276,6 +321,13 @@ class ArchiveAnalysisTests(unittest.TestCase):
             self.assertEqual(len(selected_pair_charts), 1)
             self.assertEqual(selected_pair_charts[0]["metrics"], ["y", "x"])
             self.assertTrue(Path(selected_pair_charts[0]["path"]).exists())
+            self.assertTrue(
+                Path(
+                    selected_result["charts"]["opponent_strategy_combined"][0][
+                        "path"
+                    ]
+                ).exists()
+            )
 
         self.assertEqual(result["candidate_occurrences"], 4)
         self.assertEqual(result["map_elites"]["elite_count"], 3)
@@ -296,6 +348,16 @@ class ArchiveAnalysisTests(unittest.TestCase):
                 "most_diverse_map_by_mean_pairwise_descriptor_distance"
             ],
             "map.xml",
+        )
+        inference = result["map_analysis"]["candidate_level_inference"]
+        self.assertEqual(inference["generation"], 2)
+        self.assertTrue(
+            inference["paired_map_differences"][0][
+                "holm_adjusted_p_value"
+            ]
+            >= inference["paired_map_differences"][0][
+                "paired_permutation_p_value"
+            ]
         )
         compared = result["comparison_candidates"][0]
         self.assertEqual(
@@ -373,6 +435,56 @@ class ArchiveAnalysisTests(unittest.TestCase):
             0,
         )
         self.assertEqual(interesting["per_descriptor_outliers"], [])
+
+    def test_nested_archive_chart_shows_243_cells_and_adjacent_neighbors(self):
+        metric_names = (
+            "HeavyVsLight",
+            "RangedVsMelee",
+            "WorkersVsCombatants",
+            "EarlyEconomyVsLateEconomy",
+            "NumberOfBarracks",
+        )
+        metrics = [
+            {"name": name, "min": -1.0, "max": 1.0}
+            for name in metric_names
+        ]
+        candidates = [
+            {
+                "generation": 1,
+                "candidate_index": index,
+                "policy_id": f"policy-{index}",
+                "fitness": 0.5,
+                "descriptors": dict(zip(metric_names, values)),
+                "outcomes": {"matches": 1, "win_rate": 0.5},
+            }
+            for index, values in enumerate(
+                (
+                    (-0.7, -0.7, -0.7, -0.7, -0.7),
+                    (-0.1, -0.7, -0.7, -0.7, -0.7),
+                )
+            )
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            chart = generate_flattened_archive_chart(
+                candidates,
+                metrics,
+                bins=3,
+                charts_directory=directory,
+                generation=1,
+            )
+            neighbor_chart = generate_adjacent_cell_neighbor_chart(
+                candidates,
+                metrics,
+                bins=3,
+                charts_directory=directory,
+                generation=1,
+            )
+
+            self.assertEqual(chart["grid_cell_count"], 243)
+            self.assertEqual(chart["layout"], "nested_3x3_collections")
+            self.assertTrue(Path(chart["path"]).exists())
+            self.assertEqual(neighbor_chart["adjacent_cell_boundaries"], 1)
+            self.assertTrue(Path(neighbor_chart["path"]).exists())
 
 
 if __name__ == "__main__":

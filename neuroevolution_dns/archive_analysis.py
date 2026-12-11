@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import html
 import json
 from pathlib import Path
 import re
@@ -223,6 +224,15 @@ def _summarize_comparison_map_rows(rows, metric_names):
         )
     return {
         "outcomes": _outcome_rates(wins, draws, losses),
+        "mean_game_steps": (
+            float(np.mean([
+                row["game_steps"]
+                for row in rows
+                if row.get("game_steps") is not None
+            ]))
+            if any(row.get("game_steps") is not None for row in rows)
+            else None
+        ),
         "fitness": {"count": 0, "mean": None, "best": None, "worst": None},
         "descriptor_statistics": (
             {
@@ -580,13 +590,31 @@ def _comparison_candidates(comparison_file, population_data, metric_metadata):
                 "fitness": float(candidate["fitness"]),
                 "descriptors": dict(candidate["descriptors"]),
                 "outcomes": {
-                    "overall": _candidate_wdl(candidate),
+                    "overall": {
+                        **_candidate_wdl(candidate),
+                        "mean_game_steps": candidate.get(
+                            "summary", {}
+                        ).get("mean_game_steps"),
+                    },
                     "by_opponent": {
-                        opponent: _candidate_wdl({"summary": {
-                            "candidate_wins": result.get("candidate_wins", 0),
-                            "candidate_draws": result.get("candidate_draws", 0),
-                            "candidate_losses": result.get("candidate_losses", 0),
-                        }})
+                        opponent: {
+                            **_candidate_wdl(
+                                {
+                                    "summary": {
+                                        "candidate_wins": result.get(
+                                            "candidate_wins", 0
+                                        ),
+                                        "candidate_draws": result.get(
+                                            "candidate_draws", 0
+                                        ),
+                                        "candidate_losses": result.get(
+                                            "candidate_losses", 0
+                                        ),
+                                    }
+                                }
+                            ),
+                            "mean_game_steps": result.get("mean_game_steps"),
+                        }
                         for opponent, result in candidate.get("opponents", {}).items()
                     },
                 },
@@ -598,6 +626,339 @@ def _comparison_candidates(comparison_file, population_data, metric_metadata):
             }
         )
     return enriched
+
+
+def _candidate_catalog(population_data, metric_metadata, comparison_candidates):
+    """Combine checkpoint descriptors with any candidate-level outcome records."""
+    comparisons = {
+        (candidate["generation"], candidate["candidate_index"]): candidate
+        for candidate in comparison_candidates
+    }
+    catalog = []
+    for generation_data in population_data:
+        generation = generation_data["generation"]
+        peer_distances = _mean_peer_distances(generation_data["descriptors"])
+        training_rows = {
+            int(candidate["candidate_index"]): candidate
+            for candidate in generation_data.get("candidate_evaluations", [])
+        }
+        for candidate_index in range(len(generation_data["fitness"])):
+            identity = (generation, candidate_index)
+            training = training_rows.get(candidate_index)
+            comparison = comparisons.get(identity)
+            training_opponents = (
+                training.get("by_opponent", {}) if training else {}
+            )
+            comparison_opponents = (
+                comparison.get("outcomes", {}).get("by_opponent", {})
+                if comparison
+                else {}
+            )
+            by_opponent = dict(training_opponents)
+            for opponent, outcome in comparison_opponents.items():
+                if opponent in by_opponent:
+                    continue
+                map_results = {}
+                for map_path, map_result in comparison.get(
+                    "map_performance", {}
+                ).get("by_map", {}).items():
+                    if opponent in map_result.get("by_opponent", {}):
+                        summary = map_result["by_opponent"][opponent]
+                        map_results[map_path] = {
+                            **summary["outcomes"],
+                            "mean_game_steps": summary.get("mean_game_steps"),
+                            "descriptors": {
+                                name: values["mean"]
+                                for name, values in (
+                                    summary.get("descriptor_statistics") or {}
+                                ).get("per_metric", {}).items()
+                            },
+                        }
+                descriptor_values = {}
+                descriptor_names = {
+                    name
+                    for map_result in map_results.values()
+                    for name in map_result.get("descriptors", {})
+                }
+                for descriptor_name in descriptor_names:
+                    weighted_values = [
+                        (
+                            map_result["descriptors"][descriptor_name],
+                            map_result.get("matches", 0),
+                        )
+                        for map_result in map_results.values()
+                        if descriptor_name in map_result.get("descriptors", {})
+                        and map_result.get("matches", 0)
+                    ]
+                    total_weight = sum(weight for _, weight in weighted_values)
+                    if total_weight:
+                        descriptor_values[descriptor_name] = sum(
+                            value * weight for value, weight in weighted_values
+                        ) / total_weight
+                by_opponent[opponent] = {
+                    **outcome,
+                    "descriptors": descriptor_values,
+                    "by_map": map_results,
+                }
+
+            outcomes = (
+                training["outcomes"]
+                if training is not None
+                else comparison["outcomes"]["overall"]
+                if comparison is not None
+                else _outcome_rates(0, 0, 0)
+            )
+            by_map = {}
+            for map_path in {
+                map_path
+                for opponent_data in by_opponent.values()
+                for map_path in opponent_data.get("by_map", {})
+            }:
+                map_outcome_data = [
+                    opponent_data["by_map"][map_path]
+                    for opponent_data in by_opponent.values()
+                    if map_path in opponent_data.get("by_map", {})
+                ]
+                map_counts = {
+                    key: sum(
+                        int(summary.get(key, 0))
+                        for summary in map_outcome_data
+                    )
+                    for key in ("wins", "draws", "losses")
+                }
+                game_steps = [
+                    summary["mean_game_steps"]
+                    for summary in map_outcome_data
+                    if summary.get("mean_game_steps") is not None
+                ]
+                by_map[map_path] = {
+                    **_outcome_rates(**map_counts),
+                    "mean_game_steps": (
+                        float(np.mean(game_steps)) if game_steps else None
+                    ),
+                }
+
+            if training is not None and comparison is not None:
+                evaluation_source = "training_log"
+            elif training is not None:
+                evaluation_source = "training_log"
+            elif comparison is not None:
+                evaluation_source = "comparison_file_subset"
+            else:
+                evaluation_source = "outcomes_unavailable"
+            descriptors = {
+                metric["name"]: float(
+                    generation_data["descriptors"][
+                        candidate_index, metric_index
+                    ].item()
+                )
+                for metric_index, metric in enumerate(metric_metadata)
+            }
+            catalog.append(
+                {
+                    "generation": generation,
+                    "candidate_index": candidate_index,
+                    "fitness": float(
+                        generation_data["fitness"][candidate_index].item()
+                    ),
+                    "descriptors": descriptors,
+                    "mean_distance_to_population": (
+                        training.get("mean_distance_to_population")
+                        if training is not None
+                        else float(peer_distances[candidate_index].item())
+                    ),
+                    "outcomes": outcomes,
+                    "by_opponent": by_opponent,
+                    "by_map": by_map,
+                    "evaluation_source": evaluation_source,
+                    "policy_id": (
+                        (training.get("policy_id") if training else None)
+                        or generation_data["policy_ids"][candidate_index]
+                    ),
+                }
+            )
+    return catalog
+
+
+def _candidate_map_inference(
+    candidate_catalog,
+    bootstrap_replicates=2000,
+    permutation_replicates=10000,
+):
+    """Estimate map win-rate uncertainty by resampling unique policies."""
+    if not candidate_catalog:
+        return None
+    available_generations = [
+        row["generation"]
+        for row in candidate_catalog
+        if any(
+            result.get("matches", 0)
+            for result in row.get("by_map", {}).values()
+        )
+    ]
+    if not available_generations:
+        return None
+    generation = max(available_generations)
+    latest = [
+        row for row in candidate_catalog if row["generation"] == generation
+    ]
+    unique = {}
+    for candidate in latest:
+        identity = candidate.get("policy_id") or (
+            candidate["generation"],
+            candidate["candidate_index"],
+        )
+        unique.setdefault(identity, candidate)
+    maps = sorted(
+        {
+            map_path
+            for candidate in unique.values()
+            for map_path in candidate.get("by_map", {})
+        }
+    )
+    map_values = {map_path: {} for map_path in maps}
+    for identity, candidate in unique.items():
+        for map_path, outcome in candidate.get("by_map", {}).items():
+            if outcome.get("matches", 0) and outcome.get("win_rate") is not None:
+                map_values.setdefault(map_path, {})[identity] = float(
+                    outcome["win_rate"]
+                )
+    random = np.random.default_rng(0)
+    summaries = {}
+    for map_path, values_by_policy in map_values.items():
+        values = np.asarray(list(values_by_policy.values()), dtype=np.float64)
+        if not len(values):
+            continue
+        samples = random.choice(
+            values,
+            size=(bootstrap_replicates, len(values)),
+            replace=True,
+        ).mean(axis=1)
+        summaries[map_path] = {
+            "candidate_count": len(values),
+            "mean_win_rate": float(values.mean()),
+            "confidence_interval_95": [
+                float(np.percentile(samples, 2.5)),
+                float(np.percentile(samples, 97.5)),
+            ],
+        }
+
+    pairwise = []
+    for left_index, left_map in enumerate(maps):
+        for right_map in maps[left_index + 1 :]:
+            common = sorted(
+                set(map_values.get(left_map, {}))
+                & set(map_values.get(right_map, {})),
+                key=str,
+            )
+            if not common:
+                continue
+            differences = np.asarray(
+                [
+                    map_values[left_map][identity]
+                    - map_values[right_map][identity]
+                    for identity in common
+                ],
+                dtype=np.float64,
+            )
+            samples = random.choice(
+                differences,
+                size=(bootstrap_replicates, len(differences)),
+                replace=True,
+            ).mean(axis=1)
+            interval = [
+                float(np.percentile(samples, 2.5)),
+                float(np.percentile(samples, 97.5)),
+            ]
+            signs = random.choice(
+                np.asarray([-1.0, 1.0]),
+                size=(permutation_replicates, len(differences)),
+                replace=True,
+            )
+            null_means = (signs * differences).mean(axis=1)
+            permutation_p = (
+                1
+                + int(
+                    np.count_nonzero(
+                        np.abs(null_means) >= abs(float(differences.mean()))
+                    )
+                )
+            ) / (permutation_replicates + 1)
+            pairwise.append(
+                {
+                    "map_a": left_map,
+                    "map_b": right_map,
+                    "paired_candidate_count": len(common),
+                    "mean_win_rate_difference_a_minus_b": float(
+                        differences.mean()
+                    ),
+                    "confidence_interval_95": interval,
+                    "interval_excludes_zero": interval[0] > 0 or interval[1] < 0,
+                    "paired_permutation_p_value": permutation_p,
+                }
+            )
+    ordered_p_values = sorted(
+        enumerate(pair["paired_permutation_p_value"] for pair in pairwise),
+        key=lambda item: item[1],
+    )
+    adjusted_p_values = [1.0] * len(pairwise)
+    running_adjusted = 0.0
+    for rank, (pair_index, raw_p_value) in enumerate(ordered_p_values):
+        running_adjusted = max(
+            running_adjusted,
+            min(1.0, (len(pairwise) - rank) * raw_p_value),
+        )
+        adjusted_p_values[pair_index] = running_adjusted
+    for pair, adjusted_p_value in zip(pairwise, adjusted_p_values):
+        pair["holm_adjusted_p_value"] = adjusted_p_value
+        pair["significant_after_holm_0_05"] = adjusted_p_value < 0.05
+    return {
+        "generation": generation,
+        "candidate_count": len(unique),
+        "unit": "unique candidate policy, not individual game",
+        "bootstrap_replicates": bootstrap_replicates,
+        "permutation_replicates": permutation_replicates,
+        "random_seed": 0,
+        "maps": summaries,
+        "paired_map_differences": pairwise,
+        "interpretation": (
+            "Intervals describe policy-level sampling uncertainty within this "
+            "run only. Pairwise differences use sign-flip permutation tests "
+            "paired by policy and Holm-adjusted across all map pairs; this "
+            "still does not establish generalization across training seeds."
+        ),
+    }
+
+
+def _unique_policy_rows(rows):
+    unique = {}
+    counts = {}
+    for row in rows:
+        identity = row.get("policy_id") or (
+            row["generation"],
+            row["candidate_index"],
+        )
+        previous = unique.get(identity)
+        row_matches = row.get("outcomes", {}).get("matches", 0)
+        previous_matches = (
+            previous.get("outcomes", {}).get("matches", 0)
+            if previous is not None
+            else 0
+        )
+        if (
+            previous is None
+            or row["generation"] > previous["generation"]
+            or (
+                row["generation"] == previous["generation"]
+                and row_matches > previous_matches
+            )
+        ):
+            unique[identity] = row
+        counts[identity] = counts.get(identity, 0) + 1
+    return [
+        (row, counts[identity])
+        for identity, row in unique.items()
+    ]
 
 
 def _mean_peer_distances(descriptors):
@@ -980,6 +1341,7 @@ def analyze_archive(
     outlier_z_threshold=2.0,
     charts_dir=None,
     descriptor_pairs=None,
+    opponent_strategy_combined=False,
 ):
     """Analyze one run's archived populations without simulating additional games."""
     if hard_opponent_count < 1:
@@ -988,6 +1350,8 @@ def analyze_archive(
         raise ValueError("outlier_z_threshold must be positive")
     if descriptor_pairs is not None and charts_dir is None:
         raise ValueError("--descriptor-pairs requires --charts-dir")
+    if opponent_strategy_combined and charts_dir is None:
+        raise ValueError("--opponent-strategy-combined requires --charts-dir")
     log_records = _read_generation_log(log_file)
     archive_directory = Path(archive_directory)
     checkpoint_paths = {}
@@ -1056,6 +1420,19 @@ def analyze_archive(
                 "generation": generation,
                 "fitness": evaluations[:, 0].detach().cpu().to(torch.float32),
                 "descriptors": evaluations[:, 1:].detach().cpu().to(torch.float32),
+                "policy_ids": [
+                    hashlib.sha256(
+                        candidate_values.detach()
+                        .cpu()
+                        .contiguous()
+                        .numpy()
+                        .tobytes()
+                    ).hexdigest()
+                    for candidate_values in checkpoint["population_values"]
+                ],
+                "candidate_evaluations": log_records.get(
+                    generation, {}
+                ).get("candidate_evaluations", []),
             }
         )
 
@@ -1168,6 +1545,12 @@ def analyze_archive(
     comparison_maps = _aggregate_comparison_maps(
         comparison_candidates,
     )
+    candidate_catalog = _candidate_catalog(
+        population_data,
+        metric_metadata,
+        comparison_candidates,
+    )
+    candidate_map_inference = _candidate_map_inference(candidate_catalog)
     primary_map_data = training_maps or comparison_maps
     map_analysis = {
         "training_log": training_maps,
@@ -1185,6 +1568,7 @@ def analyze_archive(
             "associated with maps or opponents; they do not prove causal "
             "strategy changes."
         ),
+        "candidate_level_inference": candidate_map_inference,
         "availability": (
             "Training-log map statistics are full evaluation summaries for "
             "new logs. Comparison-file statistics cover only candidates and "
@@ -1275,6 +1659,7 @@ def analyze_archive(
         "archive_outcomes": archive_outcomes,
         "map_analysis": map_analysis,
         "comparison_candidates": comparison_candidates,
+        "candidate_catalog": candidate_catalog,
         "most_interesting_candidates": interesting,
         "map_elites": {
             "elite_count": len(map_elites),
@@ -1303,10 +1688,19 @@ def analyze_archive(
             bins,
             charts_dir,
             descriptor_pairs=descriptor_pairs,
+            candidate_catalog=candidate_catalog,
+            max_steps=int(checkpoints[0].get("max_steps", 1)),
+            opponent_strategy_combined=opponent_strategy_combined,
         )
         map_chart = generate_map_analysis_chart(map_analysis, charts_dir)
         if map_chart is not None:
             result["charts"]["map_analysis"] = map_chart
+        inference_chart = generate_map_pairwise_inference_chart(
+            candidate_map_inference,
+            charts_dir,
+        )
+        if inference_chart is not None:
+            result["charts"]["map_pairwise_inference"] = inference_chart
     return result
 
 
@@ -1324,12 +1718,23 @@ def generate_map_analysis_chart(map_analysis, charts_directory):
     by_map = source["by_map"]
     map_paths = sorted(by_map)
     labels = [Path(path).stem for path in map_paths]
-    win_rates = [
-        by_map[path]["overall"]["outcomes"]["win_rate"]
-        if by_map[path]["overall"]["outcomes"]["win_rate"] is not None
-        else np.nan
-        for path in map_paths
-    ]
+    inference = map_analysis.get("candidate_level_inference") or {}
+    inference_maps = inference.get("maps", {})
+    has_policy_intervals = any(path in inference_maps for path in map_paths)
+    if has_policy_intervals:
+        win_rates = [
+            inference_maps[path]["mean_win_rate"]
+            if path in inference_maps
+            else np.nan
+            for path in map_paths
+        ]
+    else:
+        win_rates = [
+            by_map[path]["overall"]["outcomes"]["win_rate"]
+            if by_map[path]["overall"]["outcomes"]["win_rate"] is not None
+            else np.nan
+            for path in map_paths
+        ]
     distances = [
         (
             by_map[path]["overall"].get("descriptor_statistics") or {}
@@ -1345,7 +1750,56 @@ def generate_map_analysis_chart(map_analysis, charts_directory):
     )
     figure, axes = plt.subplots(1, 2, figsize=(15, 6), constrained_layout=True)
     positions = np.arange(len(map_paths))
-    axes[0].bar(positions - 0.18, win_rates, width=0.36, label="Win rate")
+    if has_policy_intervals:
+        errors = np.asarray(
+            [
+                [
+                    max(
+                        0.0,
+                        inference_maps[path]["mean_win_rate"]
+                        - inference_maps[path]["confidence_interval_95"][0],
+                    )
+                    if path in inference_maps
+                    else 0.0
+                    for path in map_paths
+                ],
+                [
+                    max(
+                        0.0,
+                        inference_maps[path]["confidence_interval_95"][1]
+                        - inference_maps[path]["mean_win_rate"],
+                    )
+                    if path in inference_maps
+                    else 0.0
+                    for path in map_paths
+                ],
+            ]
+        )
+        axes[0].bar(
+            positions - 0.18,
+            win_rates,
+            width=0.36,
+            yerr=errors,
+            capsize=3,
+            label="Latest-generation win rate (policy bootstrap 95% CI)",
+        )
+        for index, path in enumerate(map_paths):
+            if path in inference_maps:
+                axes[0].annotate(
+                    f"n={inference_maps[path]['candidate_count']}",
+                    (positions[index] - 0.18, win_rates[index]),
+                    xytext=(0, 7),
+                    textcoords="offset points",
+                    ha="center",
+                    fontsize="x-small",
+                )
+    else:
+        axes[0].bar(
+            positions - 0.18,
+            win_rates,
+            width=0.36,
+            label="Win rate (comparison/training aggregate)",
+        )
     axes[0].set_ylabel("Candidate win rate")
     axes[0].set_ylim(0, 1)
     distance_axis = axes[0].twinx()
@@ -1359,7 +1813,14 @@ def generate_map_analysis_chart(map_analysis, charts_directory):
     )
     distance_axis.set_ylabel("Mean pairwise descriptor distance")
     axes[0].set_xticks(positions, labels, rotation=45, ha="right")
-    axes[0].set_title("Map difficulty and behavioral diversity")
+    axes[0].set_title(
+        "Map win rate and behavioral diversity"
+        + (
+            f" (generation {inference['generation']})"
+            if has_policy_intervals
+            else ""
+        )
+    )
     axes[0].grid(axis="y", alpha=0.2)
     left_handles, left_labels = axes[0].get_legend_handles_labels()
     right_handles, right_labels = distance_axis.get_legend_handles_labels()
@@ -1398,6 +1859,84 @@ def generate_map_analysis_chart(map_analysis, charts_directory):
     return str(chart_path)
 
 
+def generate_map_pairwise_inference_chart(inference, charts_directory):
+    """Plot Holm-adjusted paired-permutation p-values for map win rates."""
+    if not inference or not inference.get("paired_map_differences"):
+        return None
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    map_paths = sorted(inference["maps"])
+    positions = {map_path: index for index, map_path in enumerate(map_paths)}
+    values = np.ones((len(map_paths), len(map_paths)), dtype=np.float64)
+    significant = np.zeros_like(values, dtype=bool)
+    for pair in inference["paired_map_differences"]:
+        left = positions[pair["map_a"]]
+        right = positions[pair["map_b"]]
+        p_value = pair["holm_adjusted_p_value"]
+        values[left, right] = values[right, left] = p_value
+        significant[left, right] = significant[right, left] = pair[
+            "significant_after_holm_0_05"
+        ]
+    figure, axis = plt.subplots(
+        figsize=(max(8, len(map_paths) * 0.8), max(7, len(map_paths) * 0.7)),
+        constrained_layout=True,
+    )
+    image = axis.imshow(values, vmin=0.0, vmax=0.1, cmap="viridis_r")
+    labels = [Path(path).stem for path in map_paths]
+    axis.set_xticks(np.arange(len(labels)), labels, rotation=60, ha="right")
+    axis.set_yticks(np.arange(len(labels)), labels)
+    axis.set_title(
+        f"Paired map win-rate tests, generation {inference['generation']}"
+    )
+    for left in range(len(map_paths)):
+        for right in range(len(map_paths)):
+            if left == right:
+                text = "-"
+            elif significant[left, right]:
+                text = "*"
+            else:
+                text = f"{values[left, right]:.2f}"
+            axis.text(
+                right,
+                left,
+                text,
+                ha="center",
+                va="center",
+                color="white" if values[left, right] < 0.06 else "black",
+                fontsize="small",
+            )
+    figure.colorbar(
+        image,
+        ax=axis,
+        label="Holm-adjusted p-value (color clipped at 0.10)",
+    )
+    figure.text(
+        0.5,
+        -0.015,
+        "* adjusted p < 0.05; sign-flip permutation paired by unique policy. "
+        "Exploratory within-run inference, not across-seed generalization.",
+        ha="center",
+        fontsize="small",
+    )
+    output = Path(charts_directory)
+    output.mkdir(parents=True, exist_ok=True)
+    chart_path = output / "map_pairwise_inference.png"
+    figure.savefig(chart_path, dpi=150, bbox_inches="tight")
+    plt.close(figure)
+    return {
+        "generation": inference["generation"],
+        "significant_pair_count": sum(
+            pair["significant_after_holm_0_05"]
+            for pair in inference["paired_map_differences"]
+        ),
+        "tested_pair_count": len(inference["paired_map_differences"]),
+        "path": str(chart_path),
+    }
+
+
 def generate_archive_charts(
     per_generation,
     population_data,
@@ -1405,6 +1944,9 @@ def generate_archive_charts(
     bins,
     charts_directory,
     descriptor_pairs=None,
+    candidate_catalog=None,
+    max_steps=None,
+    opponent_strategy_combined=False,
 ):
     """Write training trends and descriptor-space projections as PNG charts."""
     import matplotlib
@@ -1627,12 +2169,1198 @@ def generate_archive_charts(
                 "path": str(chart_path),
             }
         )
-    return {
+    chart_results = {
         "training_trends": str(trend_path),
         "descriptor_space": str(space_path),
         "grid_projection_metrics": grid_projection_metrics,
         "descriptor_pair_charts": pair_charts,
     }
+    if candidate_catalog:
+        opponent_strategy_grid = generate_opponent_strategy_grid_chart(
+            candidate_catalog,
+            metric_metadata,
+            output,
+        )
+        if opponent_strategy_grid is not None:
+            chart_results["opponent_strategy_grid"] = opponent_strategy_grid
+        opponent_charts = generate_opponent_strategy_charts(
+            candidate_catalog,
+            metric_metadata,
+            output,
+        )
+        if opponent_charts:
+            chart_results["opponent_strategy"] = opponent_charts
+        if opponent_strategy_combined:
+            combined_charts = generate_opponent_strategy_combined_charts(
+                candidate_catalog,
+                metric_metadata,
+                output,
+            )
+            if combined_charts:
+                chart_results["opponent_strategy_combined"] = combined_charts
+        latest_generation = max(row["generation"] for row in candidate_catalog)
+        for color_by in ("fitness", "win_rate"):
+            generation_chart = generate_flattened_archive_chart(
+                candidate_catalog,
+                metric_metadata,
+                bins,
+                output,
+                generation=latest_generation,
+                color_by=color_by,
+            )
+            if generation_chart is not None:
+                chart_results[
+                    "flattened_archive"
+                    if color_by == "fitness"
+                    else "flattened_archive_win_rate"
+                ] = generation_chart
+            all_generations_chart = generate_flattened_archive_chart(
+                candidate_catalog,
+                metric_metadata,
+                bins,
+                output,
+                color_by=color_by,
+            )
+            if all_generations_chart is not None:
+                chart_results[
+                    "flattened_archive_all_generations"
+                    if color_by == "fitness"
+                    else "flattened_archive_all_generations_win_rate"
+                ] = all_generations_chart
+        for generation, result_key in (
+            (latest_generation, "flattened_archive_adjacent_neighbors"),
+            (None, "flattened_archive_all_generations_adjacent_neighbors"),
+        ):
+            neighbor_chart = generate_adjacent_cell_neighbor_chart(
+                candidate_catalog,
+                metric_metadata,
+                bins,
+                output,
+                generation=generation,
+            )
+            if neighbor_chart is not None:
+                chart_results[result_key] = neighbor_chart
+        browser_path = generate_candidate_browser(
+            candidate_catalog,
+            metric_metadata,
+            output,
+            max_steps=max_steps,
+        )
+        chart_results["candidate_browser"] = browser_path
+    return chart_results
+
+
+def _opponent_strategy_rows(candidate_catalog):
+    if not candidate_catalog:
+        return None
+    available_generations = [
+        row["generation"]
+        for row in candidate_catalog
+        if any(
+            result.get("matches", 0)
+            for result in row.get("by_opponent", {}).values()
+        )
+    ]
+    if not available_generations:
+        return None
+    latest_generation = max(available_generations)
+    latest_rows = [
+        row
+        for row, _ in _unique_policy_rows(
+            [
+                row
+                for row in candidate_catalog
+                if row["generation"] == latest_generation
+            ]
+        )
+    ]
+    opponents = sorted(
+        {
+            opponent
+            for candidate in latest_rows
+            for opponent in candidate.get("by_opponent", {})
+        }
+    )
+    opponent_rows = {
+        opponent: [
+            (candidate, candidate["by_opponent"][opponent])
+            for candidate in latest_rows
+            if opponent in candidate.get("by_opponent", {})
+            and candidate["by_opponent"][opponent].get("win_rate") is not None
+        ]
+        for opponent in opponents
+    }
+    return latest_generation, opponents, opponent_rows
+
+
+def _strategy_descriptor_values(rows, metric):
+    return np.asarray(
+        [
+            outcome.get("descriptors", {}).get(
+                metric["name"],
+                candidate["descriptors"][metric["name"]],
+            )
+            for candidate, outcome in rows
+        ],
+        dtype=np.float64,
+    )
+
+
+def _binned_strategy_summary(win_rates, descriptor_values):
+    edges = np.linspace(0.0, 1.0, 11)
+    bin_indices = np.minimum(
+        np.digitize(win_rates, edges, right=True) - 1,
+        len(edges) - 2,
+    )
+    centers = []
+    means = []
+    medians = []
+    lows = []
+    highs = []
+    deviations = []
+    counts = []
+    for bin_index in range(len(edges) - 1):
+        values = descriptor_values[bin_indices == bin_index]
+        if not len(values):
+            continue
+        centers.append((edges[bin_index] + edges[bin_index + 1]) / 2)
+        means.append(float(np.mean(values)))
+        medians.append(float(np.median(values)))
+        lows.append(float(np.percentile(values, 10)))
+        highs.append(float(np.percentile(values, 90)))
+        deviations.append(float(np.std(values)))
+        counts.append(len(values))
+    return {
+        "centers": centers,
+        "means": means,
+        "medians": medians,
+        "lows": lows,
+        "highs": highs,
+        "deviations": deviations,
+        "counts": counts,
+    }
+
+
+def generate_opponent_strategy_charts(candidate_catalog, metric_metadata, output):
+    """Plot descriptor distributions against each opponent's win rate."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    strategy_data = _opponent_strategy_rows(candidate_catalog)
+    if strategy_data is None:
+        return []
+    latest_generation, opponents, opponent_rows = strategy_data
+    output = Path(output)
+    generated = []
+    for opponent in opponents:
+        rows = opponent_rows[opponent]
+        if not rows:
+            continue
+        column_count = min(3, len(metric_metadata))
+        row_count = (len(metric_metadata) + column_count - 1) // column_count
+        figure, axes = plt.subplots(
+            row_count,
+            column_count,
+            figsize=(5 * column_count, 4 * row_count),
+            squeeze=False,
+            constrained_layout=True,
+        )
+        win_rates = np.asarray(
+            [outcome["win_rate"] for _, outcome in rows], dtype=np.float64
+        )
+        for metric_index, metric in enumerate(metric_metadata):
+            axis = axes.flat[metric_index]
+            descriptor_values = _strategy_descriptor_values(rows, metric)
+            binned = _binned_strategy_summary(win_rates, descriptor_values)
+            axis.scatter(
+                win_rates,
+                descriptor_values,
+                color="0.35",
+                alpha=0.25,
+                s=24,
+                label="candidate",
+            )
+            if binned["centers"]:
+                axis.fill_between(
+                    binned["centers"],
+                    binned["lows"],
+                    binned["highs"],
+                    color="tab:blue",
+                    alpha=0.18,
+                    label="10th-90th percentile",
+                )
+                axis.plot(
+                    binned["centers"],
+                    binned["medians"],
+                    marker="o",
+                    color="tab:blue",
+                    label="median",
+                )
+                for x_value, y_value, count in zip(
+                    binned["centers"],
+                    binned["highs"],
+                    binned["counts"],
+                ):
+                    axis.annotate(
+                        f"n={count}",
+                        (x_value, y_value),
+                        xytext=(0, 4),
+                        textcoords="offset points",
+                        ha="center",
+                        fontsize="x-small",
+                    )
+            axis.set_xlim(-0.03, 1.03)
+            axis.set_ylim(metric["min"], metric["max"])
+            axis.set_xlabel("Win rate")
+            axis.set_ylabel(metric["name"])
+            axis.set_title(metric["name"])
+            axis.grid(alpha=0.2)
+        for axis in axes.flat[len(metric_metadata) :]:
+            axis.set_visible(False)
+        figure.suptitle(
+            f"{opponent}: descriptor values vs win rate "
+            f"(generation {latest_generation}; n={len(rows)})"
+        )
+        figure.text(
+            0.5,
+            -0.015,
+            "Shading is the 10th-90th percentile within 10%-wide win-rate bins; "
+            "n labels count unique candidate policies.",
+            ha="center",
+            fontsize="small",
+        )
+        filename = f"opponent_strategy_{_metric_filename_slug(opponent)}.png"
+        chart_path = output / filename
+        figure.savefig(chart_path, dpi=150, bbox_inches="tight")
+        plt.close(figure)
+        generated.append(
+            {
+                "opponent": opponent,
+                "generation": latest_generation,
+                "candidate_count": len(rows),
+                "path": str(chart_path),
+            }
+        )
+    return generated
+
+
+def generate_opponent_strategy_grid_chart(
+    candidate_catalog,
+    metric_metadata,
+    charts_directory,
+):
+    """Compare every opponent/descriptor combination in one opponent-by-metric grid."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    strategy_data = _opponent_strategy_rows(candidate_catalog)
+    if strategy_data is None or not metric_metadata:
+        return None
+    generation, opponents, opponent_rows = strategy_data
+    opponents = [opponent for opponent in opponents if opponent_rows[opponent]]
+    if not opponents:
+        return None
+    figure, axes = plt.subplots(
+        len(opponents),
+        len(metric_metadata),
+        figsize=(4.2 * len(metric_metadata), 2.8 * len(opponents)),
+        squeeze=False,
+        sharex=True,
+        constrained_layout=True,
+    )
+    for row_index, opponent in enumerate(opponents):
+        rows = opponent_rows[opponent]
+        win_rates = np.asarray(
+            [outcome["win_rate"] for _, outcome in rows], dtype=np.float64
+        )
+        for column_index, metric in enumerate(metric_metadata):
+            axis = axes[row_index, column_index]
+            descriptor_values = _strategy_descriptor_values(rows, metric)
+            binned = _binned_strategy_summary(win_rates, descriptor_values)
+            axis.scatter(
+                win_rates,
+                descriptor_values,
+                color="0.35",
+                alpha=0.25,
+                s=16,
+            )
+            if binned["centers"]:
+                axis.fill_between(
+                    binned["centers"],
+                    binned["lows"],
+                    binned["highs"],
+                    color="tab:blue",
+                    alpha=0.16,
+                )
+                axis.plot(
+                    binned["centers"],
+                    binned["medians"],
+                    marker="o",
+                    markersize=3,
+                    color="tab:blue",
+                )
+                for x_value, y_value, count in zip(
+                    binned["centers"], binned["highs"], binned["counts"]
+                ):
+                    axis.annotate(
+                        str(count),
+                        (x_value, y_value),
+                        xytext=(0, 2),
+                        textcoords="offset points",
+                        ha="center",
+                        fontsize=6,
+                    )
+            axis.set_xlim(-0.03, 1.03)
+            axis.set_ylim(metric["min"], metric["max"])
+            axis.grid(alpha=0.2)
+            if row_index == 0:
+                axis.set_title(metric["name"])
+            if column_index == 0:
+                axis.set_ylabel(f"{opponent}\n{metric['name']}")
+            if row_index == len(opponents) - 1:
+                axis.set_xlabel("Win rate")
+    figure.suptitle(
+        f"Opponent-conditioned strategies by win rate (generation {generation})"
+    )
+    figure.text(
+        0.5,
+        -0.01,
+        "Rows are opponents; columns are descriptors. Shading is the 10th-90th "
+        "percentile within 10%-wide win-rate bins; point labels give bin counts.",
+        ha="center",
+        fontsize="small",
+    )
+    output = Path(charts_directory)
+    output.mkdir(parents=True, exist_ok=True)
+    chart_path = output / "opponent_strategy_grid.png"
+    figure.savefig(chart_path, dpi=160, bbox_inches="tight")
+    plt.close(figure)
+    return {
+        "generation": generation,
+        "opponents": opponents,
+        "descriptors": [metric["name"] for metric in metric_metadata],
+        "path": str(chart_path),
+    }
+
+
+def generate_opponent_strategy_combined_charts(
+    candidate_catalog,
+    metric_metadata,
+    charts_directory,
+):
+    """Plot all descriptor means and standard deviations for each opponent."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    strategy_data = _opponent_strategy_rows(candidate_catalog)
+    if strategy_data is None:
+        return []
+    generation, opponents, opponent_rows = strategy_data
+    output = Path(charts_directory)
+    output.mkdir(parents=True, exist_ok=True)
+    generated = []
+    for opponent in opponents:
+        rows = opponent_rows[opponent]
+        if not rows:
+            continue
+        win_rates = np.asarray(
+            [outcome["win_rate"] for _, outcome in rows], dtype=np.float64
+        )
+        figure, axis = plt.subplots(
+            figsize=(9, 5), constrained_layout=True
+        )
+        for metric in metric_metadata:
+            descriptor_values = _strategy_descriptor_values(rows, metric)
+            binned = _binned_strategy_summary(win_rates, descriptor_values)
+            if not binned["centers"]:
+                continue
+            line, = axis.plot(
+                binned["centers"],
+                binned["means"],
+                marker="o",
+                markersize=3,
+                label=metric["name"],
+            )
+            axis.fill_between(
+                binned["centers"],
+                np.maximum(
+                    metric["min"],
+                    np.asarray(binned["means"]) - binned["deviations"],
+                ),
+                np.minimum(
+                    metric["max"],
+                    np.asarray(binned["means"]) + binned["deviations"],
+                ),
+                color=line.get_color(),
+                alpha=0.12,
+            )
+        axis.set_xlim(-0.03, 1.03)
+        axis.set_ylim(
+            min(metric["min"] for metric in metric_metadata),
+            max(metric["max"] for metric in metric_metadata),
+        )
+        axis.set_xlabel("Win rate")
+        axis.set_ylabel("Descriptor value")
+        axis.set_title(
+            f"{opponent}: descriptor means by win rate "
+            f"(generation {generation}; n={len(rows)})"
+        )
+        axis.grid(alpha=0.2)
+        axis.legend(loc="best", fontsize="small")
+        axis.text(
+            0.01,
+            0.01,
+            "Lines are means; shaded bands are ±1 standard deviation "
+            "within 10%-wide win-rate bins.",
+            transform=axis.transAxes,
+            fontsize="small",
+            va="bottom",
+        )
+        chart_path = output / (
+            f"opponent_strategy_combined_{_metric_filename_slug(opponent)}.png"
+        )
+        figure.savefig(chart_path, dpi=160, bbox_inches="tight")
+        plt.close(figure)
+        generated.append(
+            {
+                "opponent": opponent,
+                "generation": generation,
+                "candidate_count": len(rows),
+                "path": str(chart_path),
+            }
+        )
+    return generated
+
+
+def generate_flattened_archive_chart(
+    candidate_catalog,
+    metric_metadata,
+    bins,
+    charts_directory,
+    generation=None,
+    color_by="fitness",
+):
+    """Render a generation or archive-wide descriptor grid with candidate positions."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    if not candidate_catalog:
+        return None
+    if color_by not in ("fitness", "win_rate"):
+        raise ValueError("color_by must be 'fitness' or 'win_rate'")
+    selected_rows = (
+        candidate_catalog
+        if generation is None
+        else [
+            row for row in candidate_catalog
+            if row["generation"] == generation
+        ]
+    )
+    if not selected_rows:
+        return None
+    unique_candidates = _unique_policy_rows(
+        selected_rows
+    )
+    candidates = [row for row, _ in unique_candidates]
+    multiplicities = [count for _, count in unique_candidates]
+    if not metric_metadata:
+        return None
+    descriptor_values = np.asarray(
+        [
+            [candidate["descriptors"][metric["name"]] for metric in metric_metadata]
+            for candidate in candidates
+        ],
+        dtype=np.float64,
+    )
+    cell_ids = descriptor_cells(
+        torch.as_tensor(descriptor_values, dtype=torch.float32),
+        metric_metadata,
+        bins,
+    )
+    total_cells = bins ** len(metric_metadata)
+    output = Path(charts_directory)
+    output.mkdir(parents=True, exist_ok=True)
+    archive_wide = generation is None
+    scope = "all_generations" if archive_wide else f"generation_{generation}"
+    suffix = "_all_generations" if archive_wide else ""
+    color_name = "Fitness" if color_by == "fitness" else "Win rate"
+    cmap = "viridis" if color_by == "fitness" else "plasma"
+    if color_by == "fitness":
+        colors = np.asarray(
+            [candidate["fitness"] for candidate in candidates], dtype=np.float64
+        )
+    else:
+        colors = np.asarray(
+            [
+                candidate.get("outcomes", {}).get("win_rate")
+                if candidate.get("outcomes", {}).get("matches", 0)
+                else np.nan
+                for candidate in candidates
+            ],
+            dtype=np.float64,
+        )
+    point_sizes = np.clip(
+        np.asarray(multiplicities, dtype=np.float64) * 10 + 20, 20, 100
+    )
+
+    named_indices = {
+        metric["name"]: index for index, metric in enumerate(metric_metadata)
+    }
+    nested_names = (
+        "HeavyVsLight",
+        "RangedVsMelee",
+        "WorkersVsCombatants",
+        "EarlyEconomyVsLateEconomy",
+        "NumberOfBarracks",
+    )
+    use_nested_layout = bins == 3 and len(metric_metadata) == 5
+    if use_nested_layout:
+        fallback_indices = {
+            "HeavyVsLight": 0,
+            "RangedVsMelee": 1,
+            "WorkersVsCombatants": 2,
+            "EarlyEconomyVsLateEconomy": 3,
+            "NumberOfBarracks": 4,
+        }
+        metric_indices = {
+            name: named_indices.get(name, fallback_indices[name])
+            for name in nested_names
+        }
+        if len(set(metric_indices.values())) != 5:
+            use_nested_layout = False
+
+    figure = None
+    missing = np.isnan(colors)
+    if use_nested_layout:
+        panel_index = metric_indices["WorkersVsCombatants"]
+        row_index = metric_indices["HeavyVsLight"]
+        column_index = metric_indices["EarlyEconomyVsLateEconomy"]
+        inner_x_index = metric_indices["RangedVsMelee"]
+        inner_y_index = metric_indices["NumberOfBarracks"]
+        occupancy = np.zeros((3, 9, 9), dtype=np.int64)
+        point_x = []
+        point_y = []
+
+        def fraction_within_bin(candidate, metric_index, bin_index):
+            metric = metric_metadata[metric_index]
+            width = (metric["max"] - metric["min"]) / bins
+            lower = metric["min"] + width * bin_index
+            value = candidate["descriptors"][metric["name"]]
+            return float(np.clip((value - lower) / max(width, 1e-12), 0.05, 0.95))
+
+        for candidate, cell in zip(candidates, cell_ids):
+            panel = int(cell[panel_index])
+            x_cell = int(cell[column_index]) * 3 + int(cell[inner_x_index])
+            y_cell = int(cell[row_index]) * 3 + int(cell[inner_y_index])
+            occupancy[panel, y_cell, x_cell] += 1
+            x_local = fraction_within_bin(candidate, row_index, int(cell[row_index]))
+            y_local = fraction_within_bin(
+                candidate, column_index, int(cell[column_index])
+            )
+            point_x.append(x_cell + x_local)
+            point_y.append(y_cell + y_local)
+
+        figure, axes = plt.subplots(
+            1, 3, figsize=(19, 7), squeeze=False, constrained_layout=True
+        )
+        max_occupancy = max(1, int(occupancy.max()))
+        occupancy_image = None
+        point_artist = None
+        for panel in range(3):
+            axis = axes[0, panel]
+            occupancy_image = axis.imshow(
+                occupancy[panel],
+                cmap="Greys",
+                vmin=0,
+                vmax=max_occupancy,
+                origin="upper",
+                extent=(0, 9, 9, 0),
+                interpolation="nearest",
+            )
+            for y_cell, x_cell in zip(*np.nonzero(occupancy[panel])):
+                axis.text(
+                    x_cell + 0.5,
+                    y_cell + 0.5,
+                    str(occupancy[panel, y_cell, x_cell]),
+                    ha="center",
+                    va="center",
+                    fontsize=5,
+                    color="white" if occupancy[panel, y_cell, x_cell] > max_occupancy / 2 else "0.2",
+                )
+            selected = [
+                index
+                for index, cell in enumerate(cell_ids)
+                if int(cell[panel_index]) == panel
+            ]
+            for missing_value in (True, False):
+                indices = [
+                    index for index in selected if bool(missing[index]) == missing_value
+                ]
+                if not indices:
+                    continue
+                point_artist = axis.scatter(
+                    np.asarray(point_x)[indices],
+                    np.asarray(point_y)[indices],
+                    c=("0.6" if missing_value else colors[indices]),
+                    cmap=None if missing_value else cmap,
+                    vmin=None if missing_value or color_by == "fitness" else 0.0,
+                    vmax=None if missing_value or color_by == "fitness" else 1.0,
+                    s=point_sizes[indices],
+                    edgecolors="black",
+                    linewidths=0.35,
+                    alpha=0.8,
+                    label="outcome unavailable" if missing_value else None,
+                )
+            axis.set_xlim(0, 9)
+            axis.set_ylim(9, 0)
+            axis.set_aspect("equal")
+            axis.set_xticks([1.5, 4.5, 7.5])
+            axis.set_xticklabels(["Early", "Balanced", "Late"], fontsize=8)
+            axis.set_yticks([1.5, 4.5, 7.5])
+            axis.set_yticklabels(["Light", "Balanced", "Heavy"], fontsize=8)
+            axis.set_xticks(np.arange(10), minor=True)
+            axis.set_yticks(np.arange(10), minor=True)
+            axis.grid(which="minor", color="white", linewidth=0.7)
+            for boundary in (0, 3, 6, 9):
+                axis.axvline(boundary, color="black", linewidth=1.2)
+                axis.axhline(boundary, color="black", linewidth=1.2)
+            panel_metric = metric_metadata[panel_index]
+            panel_labels = ("Worker-heavy", "Balanced", "Combatant-heavy")
+            axis.set_title(
+                f"{panel_labels[panel]} "
+                f"({panel_metric['name']} bin {panel + 1}/3)"
+            )
+            axis.set_xlabel("Early → late economy")
+            if panel == 0:
+                axis.set_ylabel("HeavyVsLight groups")
+            if any(missing[index] for index in selected):
+                axis.legend(loc="upper right", fontsize=7)
+        figure.suptitle(
+            f"Flattened 5D behavior grid: {scope} "
+            f"({len(candidates)} unique policies; {total_cells} cells)"
+        )
+        if occupancy_image is not None:
+            figure.colorbar(
+                occupancy_image,
+                ax=axes.ravel().tolist(),
+                label="Unique policies in cell",
+                shrink=0.78,
+                pad=0.02,
+            )
+        if point_artist is not None and not missing.all():
+            figure.colorbar(
+                point_artist,
+                ax=axes.ravel().tolist(),
+                label=color_name,
+                shrink=0.78,
+                pad=0.08,
+            )
+        figure.text(
+            0.5,
+            -0.015,
+            "Within each block, columns are RangedVsMelee (ranged → melee) and "
+            "rows are NumberOfBarracks (0 → 2). Dot position within its cell "
+            "shows HeavyVsLight and EarlyEconomyVsLateEconomy values; shading "
+            "and counts show coverage, and dot color shows fitness or win rate. "
+            "Archive-wide charts deduplicate policies; marker size indicates "
+            "saved occurrences.",
+            ha="center",
+            fontsize="small",
+            wrap=True,
+        )
+    else:
+        variances = np.var(descriptor_values, axis=0)
+        x_index, y_index = sorted(
+            np.argsort(variances)[-min(2, len(metric_metadata)) :].tolist(),
+            key=lambda index: variances[index],
+            reverse=True,
+        )
+        if len(metric_metadata) == 1:
+            y_index = x_index
+        column_count = int(np.ceil(np.sqrt(total_cells)))
+        row_count = int(np.ceil(total_cells / column_count))
+        point_x = []
+        point_y = []
+        occupancy = np.zeros((row_count, column_count), dtype=np.int64)
+        for candidate, cell in zip(candidates, cell_ids):
+            flat_cell = int(np.ravel_multi_index(tuple(cell), (bins,) * len(cell)))
+            x_cell = flat_cell % column_count
+            y_cell = flat_cell // column_count
+            occupancy[y_cell, x_cell] += 1
+            x_metric = metric_metadata[x_index]
+            y_metric = metric_metadata[y_index]
+            x_local = (
+                candidate["descriptors"][x_metric["name"]] - x_metric["min"]
+            ) / max(x_metric["max"] - x_metric["min"], 1e-12)
+            y_local = (
+                candidate["descriptors"][y_metric["name"]] - y_metric["min"]
+            ) / max(y_metric["max"] - y_metric["min"], 1e-12)
+            point_x.append(x_cell + 0.05 + 0.9 * np.clip(x_local, 0.0, 1.0))
+            point_y.append(y_cell + 0.05 + 0.9 * np.clip(y_local, 0.0, 1.0))
+        figure, axis = plt.subplots(figsize=(12, 9), constrained_layout=True)
+        occupancy_image = axis.imshow(
+            occupancy,
+            cmap="Greys",
+            vmin=0,
+            vmax=max(1, int(occupancy.max())),
+            origin="upper",
+            interpolation="nearest",
+        )
+        for missing_value in (True, False):
+            indices = [
+                index for index, is_missing in enumerate(missing)
+                if bool(is_missing) == missing_value
+            ]
+            if indices:
+                point_artist = axis.scatter(
+                    np.asarray(point_x)[indices],
+                    np.asarray(point_y)[indices],
+                    c=("0.6" if missing_value else colors[indices]),
+                    cmap=None if missing_value else cmap,
+                    vmin=None if missing_value or color_by == "fitness" else 0.0,
+                    vmax=None if missing_value or color_by == "fitness" else 1.0,
+                    s=point_sizes[indices],
+                    edgecolors="black",
+                    linewidths=0.4,
+                    label="outcome unavailable" if missing_value else None,
+                )
+        axis.set_xlim(0, column_count)
+        axis.set_ylim(row_count, 0)
+        axis.set_aspect("equal")
+        axis.set_xticks(np.arange(column_count + 1), minor=True)
+        axis.set_yticks(np.arange(row_count + 1), minor=True)
+        axis.grid(which="minor", color="0.35", linewidth=0.6)
+        axis.tick_params(which="minor", bottom=False, left=False)
+        axis.set_xticks([])
+        axis.set_yticks([])
+        axis.set_title(
+            f"Flattened {len(metric_metadata)}D behavior grid: {scope} "
+            f"({len(candidates)} unique policies; {total_cells} cells)"
+        )
+        axis.set_xlabel(
+            f"Within-cell position: {metric_metadata[x_index]['name']}"
+        )
+        axis.set_ylabel(
+            f"Within-cell position: {metric_metadata[y_index]['name']}"
+        )
+        figure.colorbar(
+            occupancy_image, ax=axis, label="Unique policies in cell", shrink=0.8
+        )
+        if point_artist is not None and not missing.all():
+            figure.colorbar(point_artist, ax=axis, label=color_name, shrink=0.8)
+        if missing.any():
+            axis.legend(loc="upper right", fontsize="small")
+        figure.text(
+            0.5,
+            -0.015,
+            "Cell shading shows coverage; dot color shows fitness or win rate. "
+            "Tiles are flattened descriptor cells, not geometric neighbors.",
+            ha="center",
+            fontsize="small",
+        )
+
+    chart_suffix = "_win_rate" if color_by == "win_rate" else ""
+    chart_path = output / f"flattened_archive{suffix}{chart_suffix}.png"
+    figure.savefig(chart_path, dpi=150, bbox_inches="tight")
+    plt.close(figure)
+    return {
+        "generation": generation,
+        "scope": scope,
+        "candidate_count": len(candidates),
+        "population_slots": sum(multiplicities),
+        "grid_cell_count": total_cells,
+        "color_by": color_by,
+        "layout": "nested_3x3_collections" if use_nested_layout else "flattened",
+        "path": str(chart_path),
+    }
+
+
+def generate_adjacent_cell_neighbor_chart(
+    candidate_catalog,
+    metric_metadata,
+    bins,
+    charts_directory,
+    generation=None,
+):
+    """Plot nearest candidate pairs between face-adjacent descriptor cells."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.collections import LineCollection
+    from matplotlib.colors import Normalize
+
+    if not candidate_catalog or not metric_metadata:
+        return None
+    selected_rows = (
+        candidate_catalog
+        if generation is None
+        else [
+            row for row in candidate_catalog
+            if row["generation"] == generation
+        ]
+    )
+    unique_candidates = _unique_policy_rows(selected_rows)
+    candidates = [row for row, _ in unique_candidates]
+    multiplicities = np.asarray(
+        [count for _, count in unique_candidates], dtype=np.float64
+    )
+    if len(candidates) < 2:
+        return None
+    descriptors = np.asarray(
+        [
+            [candidate["descriptors"][metric["name"]] for metric in metric_metadata]
+            for candidate in candidates
+        ],
+        dtype=np.float64,
+    )
+    cell_ids = descriptor_cells(
+        torch.as_tensor(descriptors, dtype=torch.float32),
+        metric_metadata,
+        bins,
+    )
+    policies_by_cell = {}
+    for candidate_index, cell in enumerate(cell_ids):
+        policies_by_cell.setdefault(tuple(map(int, cell)), []).append(candidate_index)
+
+    segments = []
+    distances = []
+    for cell, left_indices in policies_by_cell.items():
+        for dimension in range(len(metric_metadata)):
+            if cell[dimension] + 1 >= bins:
+                continue
+            neighbor = list(cell)
+            neighbor[dimension] += 1
+            right_indices = policies_by_cell.get(tuple(neighbor))
+            if not right_indices:
+                continue
+            differences = (
+                descriptors[left_indices, None, :]
+                - descriptors[None, right_indices, :]
+            )
+            distance_matrix = np.linalg.norm(differences, axis=2)
+            left_position, right_position = np.unravel_index(
+                np.argmin(distance_matrix), distance_matrix.shape
+            )
+            left_index = left_indices[left_position]
+            right_index = right_indices[right_position]
+            segments.append(
+                [descriptors[left_index], descriptors[right_index]]
+            )
+            distances.append(float(distance_matrix[left_position, right_position]))
+    if not segments:
+        return None
+
+    centered = descriptors - descriptors.mean(axis=0, keepdims=True)
+    _, singular_values, right_vectors = np.linalg.svd(
+        centered, full_matrices=False
+    )
+    components = right_vectors[: min(2, len(right_vectors))]
+    projected = centered @ components.T
+    if projected.shape[1] == 1:
+        projected = np.column_stack((projected[:, 0], np.zeros(len(projected))))
+    projected_segments = []
+    for segment in segments:
+        projected_segments.append(
+            [
+                (segment[0] - descriptors.mean(axis=0)) @ components.T,
+                (segment[1] - descriptors.mean(axis=0)) @ components.T,
+            ]
+        )
+    projected_segments = [
+        [
+            point if len(point) == 2 else np.append(point, 0.0)
+            for point in segment
+        ]
+        for segment in projected_segments
+    ]
+
+    output = Path(charts_directory)
+    output.mkdir(parents=True, exist_ok=True)
+    archive_wide = generation is None
+    scope = "all selected generations" if archive_wide else f"generation {generation}"
+    filename = (
+        "flattened_archive_all_generations_adjacent_neighbors.png"
+        if archive_wide
+        else "flattened_archive_adjacent_neighbors.png"
+    )
+    chart_path = output / filename
+    figure, axis = plt.subplots(figsize=(10, 7), constrained_layout=True)
+    maximum_distance = max(max(distances), 1e-12)
+    line_collection = LineCollection(
+        projected_segments,
+        cmap="magma",
+        norm=Normalize(vmin=0.0, vmax=maximum_distance),
+        linewidths=1.2,
+        alpha=0.7,
+    )
+    line_collection.set_array(np.asarray(distances))
+    axis.add_collection(line_collection)
+    axis.scatter(
+        projected[:, 0],
+        projected[:, 1],
+        color="0.35",
+        alpha=0.55,
+        s=np.clip(multiplicities * 8 + 14, 14, 80),
+        edgecolors="white",
+        linewidths=0.3,
+    )
+    figure.colorbar(
+        line_collection,
+        ax=axis,
+        label="Full descriptor-space distance between linked policies",
+    )
+    explained = np.square(singular_values)
+    total_variance = explained.sum()
+    x_variance = explained[0] / total_variance if total_variance else 0.0
+    y_variance = (
+        explained[1] / total_variance
+        if len(explained) > 1 and total_variance
+        else 0.0
+    )
+    axis.set_xlabel(f"Descriptor PC1 ({x_variance:.1%} variance)")
+    axis.set_ylabel(f"Descriptor PC2 ({y_variance:.1%} variance)")
+    axis.set_title(
+        f"Nearest policies across adjacent behavior cells ({scope}; "
+        f"{len(segments)} cell boundaries)"
+    )
+    axis.grid(alpha=0.2)
+    figure.text(
+        0.5,
+        -0.015,
+        "Each line links the closest policy pair across one face-adjacent grid "
+        "cell boundary; line color gives the pair's true full descriptor-space "
+        "distance. Points are a 2D PCA projection, so projected line lengths "
+        "are not the distance measure.",
+        ha="center",
+        fontsize="small",
+        wrap=True,
+    )
+    figure.savefig(chart_path, dpi=160, bbox_inches="tight")
+    plt.close(figure)
+    return {
+        "scope": scope,
+        "candidate_count": len(candidates),
+        "adjacent_cell_boundaries": len(segments),
+        "path": str(chart_path),
+    }
+
+
+def generate_candidate_browser(
+    candidate_catalog,
+    metric_metadata,
+    charts_directory,
+    max_steps=None,
+):
+    """Write a self-contained searchable candidate browser as static HTML."""
+    output = Path(charts_directory)
+    output.mkdir(parents=True, exist_ok=True)
+    opponents = sorted(
+        {
+            opponent
+            for candidate in candidate_catalog
+            for opponent in candidate.get("by_opponent", {})
+        }
+    )
+    maps = sorted(
+        {
+            map_path
+            for candidate in candidate_catalog
+            for map_path in candidate.get("by_map", {})
+        }
+    )
+    descriptors_html = "".join(
+        f"""
+        <label>{html.escape(metric["name"])} min
+          <input type="number" step="any" id="dmin{index}">
+        </label>
+        <label>{html.escape(metric["name"])} max
+          <input type="number" step="any" id="dmax{index}">
+        </label>"""
+        for index, metric in enumerate(metric_metadata)
+    )
+    opponent_options = "".join(
+        f'<option value="{html.escape(name, quote=True)}">'
+        f"{html.escape(name)}</option>"
+        for name in opponents
+    )
+    map_options = "".join(
+        f'<option value="{html.escape(path, quote=True)}">'
+        f"{html.escape(Path(path).stem)}</option>"
+        for path in maps
+    )
+    serialized = json.dumps(candidate_catalog, separators=(",", ":")).replace(
+        "<", "\\u003c"
+    )
+    descriptor_names = json.dumps(
+        [metric["name"] for metric in metric_metadata]
+    ).replace("<", "\\u003c")
+    html_content = f"""<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DNS candidate browser</title>
+<style>
+body{{font:14px system-ui,sans-serif;margin:1.5rem;color:#222}}
+h1{{margin-bottom:.3rem}} .note{{color:#555;max-width:1000px}}
+fieldset{{border:1px solid #bbb;margin:1rem 0;padding:.8rem}}
+.filters{{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:.5rem}}
+label{{display:flex;flex-direction:column;gap:.2rem}} input,select{{padding:.3rem}}
+table{{border-collapse:collapse;width:100%;margin-top:1rem}}
+th,td{{border:1px solid #ccc;padding:.35rem;text-align:left;vertical-align:top}}
+th{{position:sticky;top:0;background:#f3f3f3}}
+td.desc{{font-family:monospace;font-size:12px;max-width:420px;overflow-wrap:anywhere}}
+#summary{{font-weight:600;margin:.8rem 0}} textarea{{width:100%;height:3rem}}
+</style>
+<h1>DNS candidate browser</h1>
+<p class="note">Candidate rows come from archived generation checkpoints. Per-candidate W/D/L and game duration are only available where recorded; historical comparison-file values cover its selected subset. Repeated policies across generations remain separate rows. Pairwise distance is mean descriptor distance to that generation's population.</p>
+<fieldset><legend>Match scope and search</legend><div class="filters">
+<label>Opponent<select id="opponent"><option value="">Any</option>{opponent_options}</select></label>
+<label>Map<select id="map"><option value="">Any</option>{map_options}</select></label>
+<label>Search generation/index<input id="search" type="text" placeholder="e.g. 12:3"></label>
+<label>Generation min<input id="gmin" type="number"></label>
+<label>Generation max<input id="gmax" type="number"></label>
+</div></fieldset>
+<fieldset><legend>Candidate filters</legend><div class="filters">
+<label>Fitness min<input id="fmin" type="number" step="any"></label>
+<label>Fitness max<input id="fmax" type="number" step="any"></label>
+<label>Pairwise distance min<input id="pmin" type="number" step="any"></label>
+<label>Pairwise distance max<input id="pmax" type="number" step="any"></label>
+<label>Win rate min<input id="wmin" type="number" min="0" max="1" step="any"></label>
+<label>Win rate max<input id="wmax" type="number" min="0" max="1" step="any"></label>
+<label>Draw rate min<input id="drmin" type="number" min="0" max="1" step="any"></label>
+<label>Draw rate max<input id="drmax" type="number" min="0" max="1" step="any"></label>
+<label>Loss rate min<input id="lmin" type="number" min="0" max="1" step="any"></label>
+<label>Loss rate max<input id="lmax" type="number" min="0" max="1" step="any"></label>
+<label>Game duration (% max steps) min<input id="tmin" type="number" min="0" max="100" step="any"></label>
+<label>Game duration (% max steps) max<input id="tmax" type="number" min="0" max="100" step="any"></label>
+{descriptors_html}</div></fieldset>
+<button id="selectVisible">Select all visible</button>
+<button id="clearSelection">Clear selection</button>
+<span id="summary"></span>
+<table><thead><tr><th>Select</th><th>Generation:index</th><th>Fitness</th>
+<th>W-D-L / rates</th><th>Pairwise distance</th><th>Mean steps</th>
+<th>Descriptors</th><th>Data source</th></tr></thead><tbody id="results"></tbody></table>
+<p>Selected candidate IDs for <code>--video-candidates</code> (use with archive analysis video options):</p>
+<textarea id="selection" readonly></textarea>
+<script>
+const rows={serialized};
+const descriptorNames={descriptor_names};
+const maxSteps={json.dumps(max_steps)};
+const selected=new Set();
+const ids=["opponent","map","search","gmin","gmax","fmin","fmax","pmin","pmax",
+ "wmin","wmax","drmin","drmax","lmin","lmax","tmin","tmax",
+ ...descriptorNames.flatMap((_,i)=>["dmin"+i,"dmax"+i])];
+function val(id){{return document.getElementById(id).value.trim()}}
+function number(id){{return val(id)===""?null:Number(val(id))}}
+function within(value,loId,hiId){{
+ const lo=number(loId),hi=number(hiId);
+ if(lo===null&&hi===null)return true;
+ if(value===null||value===undefined||!Number.isFinite(Number(value)))return false;
+ return (lo===null||Number(value)>=lo)&&(hi===null||Number(value)<=hi);
+}}
+function outcomeFor(row){{
+ const opponent=val("opponent"),map=val("map");
+ let result=opponent?row.by_opponent[opponent]:row.outcomes;
+ if(map) result=opponent
+   ? row.by_opponent[opponent]?.by_map?.[map]
+   : row.by_map[map];
+ return result||null;
+}}
+function duration(outcome){{
+ return outcome&&outcome.mean_game_steps!==null&&maxSteps
+   ? 100*outcome.mean_game_steps/maxSteps:null;
+}}
+function passes(row){{
+ const outcome=outcomeFor(row),query=val("search").toLowerCase();
+ const key=row.generation+":"+row.candidate_index;
+ if(query&&!key.includes(query))return false;
+ if(!within(row.generation,"gmin","gmax"))return false;
+ if(!within(row.fitness,"fmin","fmax"))return false;
+ if(!within(row.mean_distance_to_population,"pmin","pmax"))return false;
+ if(!within(outcome?.win_rate??null,"wmin","wmax"))return false;
+ if(!within(outcome?.draw_rate??null,"drmin","drmax"))return false;
+ if(!within(outcome?.loss_rate??null,"lmin","lmax"))return false;
+ if(!within(duration(outcome),"tmin","tmax"))return false;
+ for(let i=0;i<descriptorNames.length;i++){{
+   const value=row.descriptors[descriptorNames[i]];
+   if(!within(value,"dmin"+i,"dmax"+i))return false;
+ }}
+ return true;
+}}
+function render(){{
+ const visible=rows.filter(passes).sort((a,b)=>b.generation-a.generation||a.candidate_index-b.candidate_index);
+ const compared=visible.filter(row=>row.outcomes.matches>0).length;
+ const means=(values)=>values.length
+   ? values.reduce((total,value)=>total+value,0)/values.length:null;
+ const fitnessMean=means(visible.map(row=>row.fitness));
+ const distanceMean=means(visible.map(row=>row.mean_distance_to_population));
+ const scoped=visible.map(row=>outcomeFor(row)).filter(result=>result&&result.matches);
+ const winMean=means(scoped.map(result=>result.win_rate));
+ const drawMean=means(scoped.map(result=>result.draw_rate));
+ const lossMean=means(scoped.map(result=>result.loss_rate));
+ document.getElementById("summary").textContent=
+   ` ${{visible.length}} visible / ${{rows.length}} candidates; ${{compared}} with outcomes; mean fitness ${{fitnessMean===null?"n/a":fitnessMean.toFixed(3)}}; mean distance ${{distanceMean===null?"n/a":distanceMean.toFixed(3)}}; scoped W-D-L rates ${{winMean===null?"n/a":winMean.toFixed(2)}}-${{drawMean===null?"n/a":drawMean.toFixed(2)}}-${{lossMean===null?"n/a":lossMean.toFixed(2)}}`;
+ const tbody=document.getElementById("results");
+ tbody.replaceChildren();
+ for(const row of visible.slice(0,1000)){{
+   const outcome=outcomeFor(row),tr=document.createElement("tr");
+   const id=row.generation+":"+row.candidate_index;
+   const checkbox=document.createElement("input");checkbox.type="checkbox";
+   checkbox.checked=selected.has(id);checkbox.onchange=()=>{{
+     checkbox.checked?selected.add(id):selected.delete(id);updateSelection();
+   }};
+   const values=[
+     checkbox,
+     id,
+     row.fitness.toFixed(5),
+     outcome&&outcome.matches
+       ? `${{outcome.wins}}-${{outcome.draws}}-${{outcome.losses}} / W ${{outcome.win_rate.toFixed(2)}}, D ${{outcome.draw_rate.toFixed(2)}}, L ${{outcome.loss_rate.toFixed(2)}}`
+       : "unavailable",
+     row.mean_distance_to_population.toFixed(5),
+     outcome?.mean_game_steps===null||outcome?.mean_game_steps===undefined
+       ? "unavailable":outcome.mean_game_steps.toFixed(1),
+     JSON.stringify(row.descriptors),
+     row.evaluation_source
+   ];
+   for(let i=0;i<values.length;i++){{
+     const td=document.createElement("td");
+     if(i===0)td.append(values[i]);else td.textContent=values[i];
+     if(i===6)td.className="desc";
+     tr.append(td);
+   }}
+   tbody.append(tr);
+ }}
+ if(visible.length>1000){{
+   const tr=document.createElement("tr"),td=document.createElement("td");
+   td.colSpan=8;td.textContent="Showing first 1,000 matches; narrow filters to inspect more.";
+   tr.append(td);tbody.append(tr);
+ }}
+ updateSelection();
+}}
+function updateSelection(){{
+ document.getElementById("selection").value=
+  selected.size?`--video-candidates ${{Array.from(selected).join(" ")}}`:"";
+}}
+for(const id of ids)document.getElementById(id).addEventListener("input",render);
+document.getElementById("selectVisible").onclick=()=>{{
+ for(const row of rows.filter(passes))selected.add(row.generation+":"+row.candidate_index);
+ render();
+}};
+document.getElementById("clearSelection").onclick=()=>{{selected.clear();render()}};
+render();
+</script></html>"""
+    browser_path = output / "candidate_browser.html"
+    browser_path.write_text(html_content, encoding="utf-8")
+    return str(browser_path)
 
 
 def _resolve_descriptor_pairs(metric_metadata, requested_pairs=None):
@@ -1689,9 +3417,10 @@ def generate_interesting_candidate_videos(
     videos_directory,
     opponents=None,
     maps=None,
-    candidate_limit=5,
+    candidate_limit=None,
     step_speed=30.0,
     max_attempts=1,
+    explicit_candidates=None,
 ):
     """Re-evaluate and record the ranked interesting candidates from checkpoints."""
     from game import Game, GameConfig
@@ -1740,8 +3469,39 @@ def generate_interesting_candidate_videos(
             if opponent != "self_play"
         ]
 
+    if explicit_candidates is not None:
+        catalog = {
+            (row["generation"], row["candidate_index"]): row
+            for row in result.get("candidate_catalog", [])
+        }
+        for requested in explicit_candidates:
+            try:
+                generation_text, index_text = requested.split(":", maxsplit=1)
+                identity = (int(generation_text), int(index_text))
+            except (TypeError, ValueError) as error:
+                raise ValueError(
+                    f"invalid --video-candidates value {requested!r}; "
+                    "use GENERATION:INDEX"
+                ) from error
+            candidate = catalog.get(identity)
+            if candidate is None:
+                raise ValueError(
+                    f"video candidate {identity[0]}:{identity[1]} is not in "
+                    "the selected archive analysis"
+                )
+            target_opponents = [
+                opponent
+                for opponent in candidate.get("by_opponent", {})
+                if opponent != "self_play"
+            ]
+            add_recommendation(
+                candidate,
+                "selected_in_candidate_browser",
+                target_opponents,
+            )
+
     overall_best = interesting["overall_best_win_rate"]
-    if overall_best is not None:
+    if explicit_candidates is None and overall_best is not None:
         candidate_outcomes = overall_best.get("outcomes", {}).get(
             "by_opponent", {}
         )
@@ -1761,38 +3521,45 @@ def generate_interesting_candidate_videos(
             "highest_overall_win_rate",
             target_opponents,
         )
-    for entry in interesting["hard_opponent_winners"]:
+    if explicit_candidates is None:
+        for entry in interesting["hard_opponent_winners"]:
+            add_recommendation(
+                entry["candidate"],
+                "best_against_hard_opponents",
+                entry["hard_opponents_won"],
+            )
         add_recommendation(
-            entry["candidate"],
-            "best_against_hard_opponents",
-            entry["hard_opponents_won"],
-        )
-    add_recommendation(
-        interesting["most_behaviorally_distinct"],
-        "most_behaviorally_distinct",
-        hard_opponents,
-    )
-    add_recommendation(
-        interesting["most_behaviorally_distinct_winner"],
-        "most_behaviorally_distinct_with_at_least_50_percent_win_rate",
-        hard_opponents,
-    )
-    add_recommendation(
-        interesting["balanced_hard_opponent_and_diversity"],
-        "balanced_hard_opponent_performance_and_diversity",
-        hard_opponents,
-    )
-    for entry in interesting["per_descriptor_outliers"]:
-        add_recommendation(
-            entry["candidate"],
-            f"descriptor_outlier:{entry['descriptor']}",
+            interesting["most_behaviorally_distinct"],
+            "most_behaviorally_distinct",
             hard_opponents,
         )
+        add_recommendation(
+            interesting["most_behaviorally_distinct_winner"],
+            "most_behaviorally_distinct_with_at_least_50_percent_win_rate",
+            hard_opponents,
+        )
+        add_recommendation(
+            interesting["balanced_hard_opponent_and_diversity"],
+            "balanced_hard_opponent_performance_and_diversity",
+            hard_opponents,
+        )
+        for entry in interesting["per_descriptor_outliers"]:
+            add_recommendation(
+                entry["candidate"],
+                f"descriptor_outlier:{entry['descriptor']}",
+                hard_opponents,
+            )
 
     if not recommendations:
         raise ValueError(
             "no interesting candidates were selected; provide a matching "
             "comparison JSON or adjust the analysis scope"
+        )
+    if explicit_candidates is not None and not explicit_candidates:
+        raise ValueError("--video-candidates requires at least one GENERATION:INDEX")
+    if candidate_limit is None:
+        candidate_limit = (
+            len(explicit_candidates) if explicit_candidates is not None else 5
         )
     if candidate_limit < 1:
         raise ValueError("candidate_limit must be positive")
@@ -1834,6 +3601,26 @@ def generate_interesting_candidate_videos(
         grouped.setdefault(candidate["generation"], []).append(recommendation)
 
     generated = []
+    total_video_jobs = sum(
+        len(
+            list(opponents)
+            if opponents
+            else recommendation["opponents"]
+            or hard_opponents
+            or list(
+                checkpoint_cache[
+                    recommendation["candidate"]["generation"]
+                ].get("opponents", [])
+            )
+        )
+        for recommendation in selected_candidates
+    )
+    completed_video_jobs = 0
+    print(
+        f"Generating videos for {len(selected_candidates)} selected candidates; "
+        f"{total_video_jobs} candidate/opponent sequences, "
+        f"up to {max_attempts} attempts each."
+    )
     for generation, generation_recommendations in grouped.items():
         checkpoint_path = archive_directory / f"generation_{generation:04d}.pt"
         checkpoint = load_best(checkpoint_path)
@@ -1922,12 +3709,21 @@ def generate_interesting_candidate_videos(
                         ).get("by_map", {})
 
                         def map_rank(map_path):
-                            opponent_result = map_performance.get(
-                                map_path, {}
-                            ).get("by_opponent", {}).get(opponent_name)
+                            opponent_result = (
+                                candidate.get("by_opponent", {})
+                                .get(opponent_name, {})
+                                .get("by_map", {})
+                                .get(map_path)
+                            )
+                            if opponent_result is None:
+                                opponent_result = map_performance.get(
+                                    map_path, {}
+                                ).get("by_opponent", {}).get(opponent_name)
                             if opponent_result is None:
                                 return (0.0, 0)
-                            outcomes = opponent_result["outcomes"]
+                            outcomes = opponent_result.get(
+                                "outcomes", opponent_result
+                            )
                             return (
                                 outcomes.get("win_rate") or 0.0,
                                 outcomes.get("wins", 0)
@@ -1945,6 +3741,46 @@ def generate_interesting_candidate_videos(
                         / f"candidate_{candidate['candidate_index']}"
                         / opponent_name
                     )
+                    completed_video_jobs += 1
+                    print(
+                        f"[{completed_video_jobs}/{total_video_jobs}] "
+                        f"generation={generation} "
+                        f"candidate={candidate['candidate_index']} "
+                        f"reason={','.join(recommendation['reasons'])} "
+                        f"opponent={opponent_name} maps={candidate_maps}; "
+                        f"attempting up to {max_attempts} GIF(s)"
+                    )
+
+                    def report_attempt(event):
+                        if event["event"] == "attempt_started":
+                            opponent_label = event["opponent"]
+                            if event.get("self_play_opponent_index") is not None:
+                                opponent_label += (
+                                    " (population candidate "
+                                    f"{event['self_play_opponent_index']})"
+                                )
+                            print(
+                                f"  attempt {event['attempt']}/"
+                                f"{event['max_attempts']}: map="
+                                f"{event['map_path']} matchup="
+                                f"candidate {event['candidate_index']} vs "
+                                f"{opponent_label}"
+                            )
+                            return
+                        outcome = event["result"]["outcome"]
+                        rematches = (
+                            "stopping after win"
+                            if outcome == "win"
+                            else "rematch required"
+                            if event["attempt"] < event["max_attempts"]
+                            else "attempt limit reached"
+                        )
+                        print(
+                            f"  result: {outcome}; steps="
+                            f"{event['result'].get('game_steps', 'unknown')}; "
+                            f"{rematches}"
+                        )
+
                     opponent_results[opponent_name] = record_candidate_until_win(
                         problem,
                         population,
@@ -1955,6 +3791,13 @@ def generate_interesting_candidate_videos(
                         opponent_directory,
                         max_attempts=max_attempts,
                         step_speed=step_speed,
+                        progress_callback=report_attempt,
+                    )
+                    video_result = opponent_results[opponent_name]
+                    print(
+                        f"  completed {completed_video_jobs}/"
+                        f"{total_video_jobs}: {video_result['attempts']} "
+                        f"attempt(s); win_found={video_result['win_found']}"
                     )
                 candidate_reports.append(
                     {
@@ -2100,6 +3943,14 @@ def main():
         ),
     )
     parser.add_argument(
+        "--opponent-strategy-combined",
+        action="store_true",
+        help=(
+            "Also generate one all-descriptor mean±standard-deviation chart "
+            "per opponent; requires --charts-dir."
+        ),
+    )
+    parser.add_argument(
         "--generate-videos",
         metavar="DIRECTORY",
         help="Re-evaluate selected interesting candidates and save comparison GIFs.",
@@ -2126,8 +3977,19 @@ def main():
     parser.add_argument(
         "--video-candidate-limit",
         type=int,
-        default=5,
-        help="Maximum distinct interesting candidates to video (default 5).",
+        help=(
+            "Maximum distinct candidates to video (automatic selection defaults "
+            "to 5; explicit browser selections default to all)."
+        ),
+    )
+    parser.add_argument(
+        "--video-candidates",
+        nargs="+",
+        metavar="GENERATION:INDEX",
+        help=(
+            "Video candidates selected in candidate_browser.html instead of "
+            "automatically ranked interesting candidates."
+        ),
     )
     parser.add_argument(
         "--video-step-speed",
@@ -2151,6 +4013,7 @@ def main():
         outlier_z_threshold=args.outlier_z_threshold,
         charts_dir=args.charts_dir,
         descriptor_pairs=args.descriptor_pairs,
+        opponent_strategy_combined=args.opponent_strategy_combined,
     )
     for generation in result["per_generation"]:
         coverage = generation["coverage"]
@@ -2318,6 +4181,7 @@ def main():
             candidate_limit=args.video_candidate_limit,
             step_speed=args.video_step_speed,
             max_attempts=args.video_win_attempts,
+            explicit_candidates=args.video_candidates,
         )
         result["generated_videos"] = video_result
         print(f"saved_interesting_videos={video_result['videos_directory']}")

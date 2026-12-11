@@ -357,12 +357,14 @@ class ConvLSTMProblemTests(unittest.TestCase):
                         fitness=score,
                         winner=winner,
                         player=0,
+                        num_steps=5,
                     ),
                     SimpleNamespace(
                         score=score,
                         fitness=score,
                         winner=winner,
                         player=1,
+                        num_steps=5,
                     ),
                 )
 
@@ -491,6 +493,7 @@ class ProductionOutcomeFitnessTests(unittest.TestCase):
             player=0,
             winner=winner,
             won=winner == 0,
+            num_steps=5,
         )
         with (
             patch(
@@ -521,7 +524,12 @@ class ProductionOutcomeFitnessTests(unittest.TestCase):
         self.assertAlmostEqual(self._score(1), 4.7)
 
     def test_production_reward_is_capped(self):
-        trajectory = SimpleNamespace(player=0, winner=1, won=False)
+        trajectory = SimpleNamespace(
+            player=0,
+            winner=1,
+            won=False,
+            num_steps=5,
+        )
         with (
             patch(
                 "neuroevolution_dns.fitness_evaluator.count_produced",
@@ -594,8 +602,12 @@ class PopulationOpponentTests(unittest.TestCase):
                 score = 0.2 if game.map_path == "small.xml" else 0.6
                 winner = 0 if game.map_path == "small.xml" else None
                 return (
-                    SimpleNamespace(score=score, winner=winner, player=0),
-                    SimpleNamespace(score=score, winner=winner, player=1),
+                    SimpleNamespace(
+                        score=score, winner=winner, player=0, num_steps=5
+                    ),
+                    SimpleNamespace(
+                        score=score, winner=winner, player=1, num_steps=5
+                    ),
                 )
 
         first_game = SimpleNamespace(
@@ -632,6 +644,30 @@ class PopulationOpponentTests(unittest.TestCase):
             {"wins": 1, "draws": 1, "losses": 0},
         )
         self.assertEqual(outcome_summary["bot2"]["matches"], 2)
+        candidate_summary = problem.summarize_population_candidates(
+            population,
+            ["bot0", "bot1", "bot2", "bot3"],
+        )
+        self.assertEqual(len(candidate_summary), 1)
+        self.assertEqual(
+            candidate_summary[0]["by_opponent"]["bot2"]["by_map"][
+                "small.xml"
+            ]["wins"],
+            1,
+        )
+        self.assertEqual(
+            candidate_summary[0]["by_opponent"]["bot2"]["by_map"][
+                "large.xml"
+            ]["draws"],
+            1,
+        )
+        self.assertEqual(
+            candidate_summary[0]["by_opponent"]["bot2"]["by_map"][
+                "small.xml"
+            ]["mean_game_steps"],
+            5.0,
+        )
+        self.assertEqual(candidate_summary[0]["outcomes"]["matches"], 2)
         self.assertTrue(
             torch.allclose(
                 population.evals.as_subclass(torch.Tensor)[0],
@@ -662,8 +698,12 @@ class PopulationOpponentTests(unittest.TestCase):
                     ).detach().clone(),
                 ))
                 return (
-                    SimpleNamespace(score=0.0, winner=None, player=0),
-                    SimpleNamespace(score=0.0, winner=None, player=1),
+                    SimpleNamespace(
+                        score=0.0, winner=None, player=0, num_steps=5
+                    ),
+                    SimpleNamespace(
+                        score=0.0, winner=None, player=1, num_steps=5
+                    ),
                 )
 
         class Fitness:
@@ -750,8 +790,12 @@ class PopulationOpponentTests(unittest.TestCase):
                 self.opponents.append(game.p1)
                 score = next(game.p0.policy.parameters()).detach().flatten()[0].item()
                 return (
-                    SimpleNamespace(score=score, winner=None, player=0),
-                    SimpleNamespace(score=score, winner=None, player=1),
+                    SimpleNamespace(
+                        score=score, winner=None, player=0, num_steps=5
+                    ),
+                    SimpleNamespace(
+                        score=score, winner=None, player=1, num_steps=5
+                    ),
                 )
 
         class Fitness:
@@ -903,8 +947,12 @@ class PopulationOpponentTests(unittest.TestCase):
                 self.opponents.append(game.p1)
                 score = next(game.p0.policy.parameters()).detach().flatten()[0].item()
                 return (
-                    SimpleNamespace(score=score, winner=None, player=0),
-                    SimpleNamespace(score=score, winner=None, player=1),
+                    SimpleNamespace(
+                        score=score, winner=None, player=0, num_steps=5
+                    ),
+                    SimpleNamespace(
+                        score=score, winner=None, player=1, num_steps=5
+                    ),
                 )
 
         class Fitness:

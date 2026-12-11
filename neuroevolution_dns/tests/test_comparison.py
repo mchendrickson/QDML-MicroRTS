@@ -11,12 +11,32 @@ import torch
 from neuroevolution_dns.comparison import (
     ComparisonEvaluationWorker,
     _report_comparison_progress,
+    _play_match,
     compare_candidates,
     record_candidate_until_win,
 )
 
 
 class ComparisonTests(unittest.TestCase):
+    def test_match_result_includes_trajectory_step_count(self):
+        class FakeRecorder:
+            def trajectories(self, winner):
+                return [
+                    SimpleNamespace(
+                        player=0,
+                        winner=winner,
+                        num_steps=37,
+                    )
+                ]
+
+        game = SimpleNamespace(
+            play=lambda recorder, frame_callback=None: 0
+        )
+        with patch("neuroevolution_dns.comparison.GameRecorder", FakeRecorder):
+            result = _play_match(game, "map.xml", [], None, 30)
+
+        self.assertEqual(result["game_steps"], 37)
+
     def test_comparison_progress_overwrites_one_terminal_line(self):
         class TerminalBuffer(StringIO):
             def isatty(self):
@@ -109,7 +129,9 @@ class ComparisonTests(unittest.TestCase):
 
         class FakeRecorder:
             def trajectories(self, winner):
-                return [SimpleNamespace(winner=winner)]
+                return [
+                    SimpleNamespace(winner=winner, num_steps=100)
+                ]
 
         problem = SimpleNamespace(
             diversity_evaluator=SimpleNamespace(metrics=[Metric()]),

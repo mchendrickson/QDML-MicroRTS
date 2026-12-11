@@ -69,6 +69,7 @@ def _play_match(game, map_path, metrics, video_path, step_speed):
         "outcome": outcome,
         "win_loss": _OUTCOME_SCORES[outcome],
         "metrics": metric_scores,
+        "game_steps": int(trajectory.num_steps),
     }
     if video_path is not None:
         _save_gif(frames, video_path, step_speed)
@@ -184,6 +185,14 @@ def _summarize_matches(matches, metric_names):
         "loss_rate": outcome_counts["loss"] / match_count,
         "mean_win_loss": float(np.mean([match["win_loss"] for match in matches])),
     }
+    game_steps = [
+        int(match["game_steps"])
+        for match in matches
+        if match.get("game_steps") is not None
+    ]
+    summary["mean_game_steps"] = (
+        float(np.mean(game_steps)) if game_steps else None
+    )
     summary["mean_metrics"] = {
         name: float(np.mean([match["metrics"][name] for match in matches]))
         for name in metric_names
@@ -584,6 +593,7 @@ def record_candidate_until_win(
     videos_dir,
     max_attempts,
     step_speed=30.0,
+    progress_callback=None,
 ):
     """Record repeated matches until the candidate wins or the attempt limit."""
     candidate_index = int(candidate_index)
@@ -632,6 +642,18 @@ def record_candidate_until_win(
             )
         else:
             game_opponent = opponent
+        if progress_callback is not None:
+            progress_callback(
+                {
+                    "event": "attempt_started",
+                    "candidate_index": candidate_index,
+                    "opponent": opponent_name,
+                    "map_path": map_path,
+                    "attempt": attempt_index + 1,
+                    "max_attempts": max_attempts,
+                    "self_play_opponent_index": partner_index,
+                }
+            )
         game = Game(
             agent,
             game_opponent,
@@ -654,6 +676,18 @@ def record_candidate_until_win(
         if partner_index is not None:
             result["self_play_opponent_index"] = partner_index
         attempts.append(result)
+        if progress_callback is not None:
+            progress_callback(
+                {
+                    "event": "attempt_finished",
+                    "candidate_index": candidate_index,
+                    "opponent": opponent_name,
+                    "map_path": map_path,
+                    "attempt": attempt_index + 1,
+                    "max_attempts": max_attempts,
+                    "result": result,
+                }
+            )
         if result["outcome"] == "win":
             break
 

@@ -110,10 +110,16 @@ class CandidateEvaluationWorker:
             trajectories,
             opponent_name=self.opponent_names[bucket_index],
         )
+        agent_trajectory = next(
+            trajectory
+            for trajectory in trajectories
+            if trajectory.player == 0
+        )
         return np.asarray(
             [
                 *diversity_scores,
                 fitness,
+                agent_trajectory.num_steps,
                 game_outcome_code(trajectories),
             ],
             dtype=np.float32,

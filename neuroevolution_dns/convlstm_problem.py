@@ -1,4 +1,5 @@
 from copy import deepcopy
+import hashlib
 import gc
 import sys
 import time
@@ -229,6 +230,13 @@ class ConvLSTMProblem(NEProblem):
             ]
             for _ in range(len(population))
         ]
+        map_steps = [
+            [
+                [None for _ in self.map_paths]
+                for _ in self.opponents
+            ]
+            for _ in range(len(population))
+        ]
         partner_indices = [
             self._sample_self_play_partner(index, len(population))
             if any(
@@ -273,7 +281,7 @@ class ConvLSTMProblem(NEProblem):
                 partner_indices,
                 progress=progress,
             )
-        expected_size = len(self.diversity_evaluator.metrics) + 2
+        expected_size = len(self.diversity_evaluator.metrics) + 3
         for candidate_index, opponent_index, map_index, scores in results:
             score_values = np.asarray(scores, dtype=np.float32)
             if score_values.shape != (expected_size,):
@@ -287,7 +295,10 @@ class ConvLSTMProblem(NEProblem):
                     f"candidate evaluation returned invalid outcome {score_values[-1]}"
                 )
             map_scores[candidate_index][opponent_index][map_index] = (
-                score_values[:-1]
+                score_values[:-2]
+            )
+            map_steps[candidate_index][opponent_index][map_index] = int(
+                score_values[-2]
             )
             map_outcomes[candidate_index][opponent_index][map_index] = outcome_code
 
@@ -318,9 +329,24 @@ class ConvLSTMProblem(NEProblem):
                 "candidate_opponents": tuple(
                     tuple(opponents) for opponents in candidate_opponents
                 ),
+                "policy_ids": tuple(
+                    hashlib.sha256(
+                        values[candidate_index].contiguous().numpy().tobytes()
+                    ).hexdigest()
+                    for candidate_index in range(len(population))
+                ),
                 "map_scores": tuple(
                     tuple(
                         tuple(map_scores[candidate_index][opponent_index])
+                        if opponent_index in candidate_opponents[candidate_index]
+                        else None
+                        for opponent_index in range(len(self.opponents))
+                    )
+                    for candidate_index in range(len(population))
+                ),
+                "map_steps": tuple(
+                    tuple(
+                        tuple(map_steps[candidate_index][opponent_index])
                         if opponent_index in candidate_opponents[candidate_index]
                         else None
                         for opponent_index in range(len(self.opponents))
@@ -347,6 +373,146 @@ class ConvLSTMProblem(NEProblem):
             )
         )
         self._evaluation_batch_count += 1
+
+    def summarize_population_candidates(self, population, opponent_names):
+        """Join current survivors to their per-opponent/map evaluation results."""
+        opponent_names = list(opponent_names)
+        if len(opponent_names) != len(self.opponents):
+            raise ValueError("opponent_names must match the configured opponents")
+        values = population.values.detach().cpu()
+        evaluations = population.evals.as_subclass(torch.Tensor).detach().cpu()
+        descriptors = evaluations[:, 1:]
+        distances = torch.cdist(descriptors, descriptors)
+        distances.fill_diagonal_(0.0)
+        peer_distances = (
+            distances.sum(dim=1) / max(len(population) - 1, 1)
+        )
+        metric_names = [metric.name for metric in self.diversity_evaluator.metrics]
+        evaluations_by_policy = {}
+        for record in self._generation_outcome_records:
+            for candidate_index, opponent_indices in enumerate(
+                record["candidate_opponents"]
+            ):
+                policy_id = record["policy_ids"][candidate_index]
+                policy_results = evaluations_by_policy.setdefault(
+                    policy_id,
+                    {
+                        name: {map_path: [] for map_path in self.map_paths}
+                        for name in opponent_names
+                    },
+                )
+                for opponent_index in opponent_indices:
+                    opponent_name = opponent_names[opponent_index]
+                    for map_index, map_path in enumerate(self.map_paths):
+                        scores = record["map_scores"][candidate_index][
+                            opponent_index
+                        ][map_index]
+                        outcome = record["outcomes"][candidate_index][
+                            opponent_index
+                        ][map_index]
+                        steps = record["map_steps"][candidate_index][
+                            opponent_index
+                        ][map_index]
+                        if scores is None or outcome is None or steps is None:
+                            raise RuntimeError(
+                                "candidate-level evaluation data is incomplete"
+                            )
+                        policy_results[opponent_name][map_path].append(
+                            (scores, outcome, steps)
+                        )
+
+        candidates = []
+        for candidate_index, candidate_values in enumerate(values):
+            policy_id = hashlib.sha256(
+                candidate_values.contiguous().numpy().tobytes()
+            ).hexdigest()
+            if policy_id not in evaluations_by_policy:
+                raise RuntimeError(
+                    "a surviving candidate has no matching evaluation record"
+                )
+            policy_results = evaluations_by_policy[policy_id]
+            all_rows = [
+                row
+                for opponent_name in opponent_names
+                for map_path in self.map_paths
+                for row in policy_results[opponent_name][map_path]
+            ]
+            by_opponent = {}
+            for opponent_name in opponent_names:
+                map_results = {}
+                opponent_rows = []
+                for map_path in self.map_paths:
+                    rows = policy_results[opponent_name][map_path]
+                    map_results[map_path] = {
+                        "map_path": map_path,
+                        **self._summarize_candidate_matches(rows, metric_names),
+                    }
+                    opponent_rows.extend(rows)
+                by_opponent[opponent_name] = {
+                    **self._summarize_candidate_matches(
+                        opponent_rows,
+                        metric_names,
+                    ),
+                    "by_map": map_results,
+                }
+            candidates.append(
+                {
+                    "candidate_index": candidate_index,
+                    "policy_id": policy_id,
+                    "fitness": float(evaluations[candidate_index, 0].item()),
+                    "descriptors": {
+                        name: float(
+                            descriptors[candidate_index, metric_index].item()
+                        )
+                        for metric_index, name in enumerate(metric_names)
+                    },
+                    "mean_distance_to_population": float(
+                        peer_distances[candidate_index].item()
+                    ),
+                    "outcomes": self._summarize_candidate_matches(
+                        all_rows,
+                        metric_names,
+                    ),
+                    "by_opponent": by_opponent,
+                }
+            )
+        return candidates
+
+    @staticmethod
+    def _summarize_candidate_matches(rows, metric_names):
+        wins = sum(outcome == 1 for _, outcome, _ in rows)
+        draws = sum(outcome == 0 for _, outcome, _ in rows)
+        losses = sum(outcome == -1 for _, outcome, _ in rows)
+        count = len(rows)
+        return {
+            "wins": wins,
+            "draws": draws,
+            "losses": losses,
+            "matches": count,
+            "win_rate": wins / count if count else None,
+            "draw_rate": draws / count if count else None,
+            "loss_rate": losses / count if count else None,
+            "mean_game_steps": (
+                float(np.mean([steps for _, _, steps in rows]))
+                if rows
+                else None
+            ),
+            "descriptors": (
+                {
+                    name: float(
+                        np.mean([scores[index] for scores, _, _ in rows])
+                    )
+                    for index, name in enumerate(metric_names)
+                }
+                if rows
+                else {}
+            ),
+            "fitness": (
+                float(np.mean([scores[-1] for scores, _, _ in rows]))
+                if rows
+                else None
+            ),
+        }
 
     def _start_evaluation_progress(self, total_jobs, candidate_count):
         if total_jobs < 1:
@@ -754,9 +920,17 @@ class ConvLSTMProblem(NEProblem):
             trajectories,
             opponent_name=self.opponent_names[bucket_index],
         )
+        agent_trajectory = next(
+            trajectory
+            for trajectory in trajectories
+            if trajectory.player == 0
+        )
         return np.append(
             np.append(diversity_scores, fitness),
-            game_outcome_code(trajectories),
+            [
+                agent_trajectory.num_steps,
+                game_outcome_code(trajectories),
+            ],
         )
 
     def _evaluate_population_parallel(

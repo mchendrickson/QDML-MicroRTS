@@ -80,17 +80,11 @@ The analysis reports per-generation and global descriptor statistics, including
 mean pairwise distance as a percentage of the theoretical descriptor-space
 diagonal (an upper bound based on declared ranges; unreachable corners can make
 the percentage conservative). New generation logs also include map- and
-opponent-specific W/D/L, fitness, and descriptor summaries. Older logs do not
-have those full-population map statistics; a matching comparison JSON can still
-provide map outcomes and descriptor profiles for its selected candidates.
-Candidate-level outcomes and interesting-candidate rankings use a matching
-comparison JSON (automatically read from beside the log when present), since
-archived generation checkpoints do not contain individual W/D/L records. The
-rankings include best overall win rate, strongest results against the archive's
-hardest opponents, generation-relative behavioral outliers, and a balanced
-hard-opponent/diversity score. Descriptor outliers use a configurable
-two-standard-deviation threshold, which is an effect-size heuristic rather than
-a statistical significance test.
+opponent-specific W/D/L, fitness, and descriptor summaries. New logs also keep
+per-survivor candidate/opponent/map outcomes and game lengths; older logs lack
+those records, so matching comparison JSON contributes outcomes only for its
+selected candidates. Interesting-candidate rankings use the comparison file
+when available and otherwise report behavior-only rankings.
 
 `--charts-dir` creates PNG training-trend charts and 2D descriptor projections
 (the two most variable axes with grid bins, plus a continuous PCA view), along
@@ -103,14 +97,37 @@ select specific pairs, for example:
     --descriptor-pairs WorkersVsCombatants:NumberOfBarracks
 
 The pair names must match the logged descriptor names exactly. JSON remains the
-canonical output; the charts are quick visual summaries.
+canonical output; the charts are quick visual summaries. The chart directory
+also contains a single opponent-by-descriptor strategy grid and individual
+opponent charts. Use `--opponent-strategy-combined` to additionally create one
+all-descriptor mean±standard-deviation chart per opponent.
+
+The flattened archive charts are generation-specific for fitness and win rate,
+and archive-wide counterparts include unique policies from all selected
+generations. With the five standard descriptors and three bins, each uses the
+requested three-panel layout of 243 cells; shading and counts show cell
+coverage, while dots show within-cell positions. The adjacent-neighbor chart
+links the closest policies across face-adjacent cells and colors links by their
+full descriptor-space distance. The chart directory also contains the
+self-contained `candidate_browser.html`. The browser filters fitness, each
+descriptor, W/D/L rates, opponent/map, generation, game duration, and
+generation-relative pairwise distance. It can export selected
+`GENERATION:INDEX` values for video reruns.
+
+Map-win-rate charts include policy-level bootstrap 95% confidence intervals when candidate/map outcomes
+are available. `map_pairwise_inference.png` and the analysis JSON report paired
+sign-flip permutation tests with Holm correction across map pairs. These
+describe variation among policies within one analyzed generation/run; they do
+not establish generalization across training seeds.
 `--generate-videos DIRECTORY` reruns selected interesting candidates and records
 GIFs; by default it tries candidate-ranked maps against the hardest fixed
 opponents (excluding sampled self-play). `--video-win-attempts N` caps retries
 per candidate/opponent and stops at the first win; the resulting
 `video_attempts.json` distinguishes a found win from an exhausted attempt limit.
 These win-seeking retries are illustrative, not an unbiased win-rate estimate.
-Use `--video-opponents` and `--video-maps` to change targets, and
+Use `--video-candidates GENERATION:INDEX ...` to video browser-selected
+candidates instead of automatic recommendations. Use `--video-opponents` and
+`--video-maps` to change targets, and
 `--video-candidate-limit` to cap the number of controllers. For human browsing,
 keep JSON as the source of truth and use the PNG charts for quick trends; a
 small static HTML report with filterable candidate/map tables and links to GIFs
