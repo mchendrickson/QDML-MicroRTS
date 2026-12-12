@@ -34,7 +34,7 @@ def make_env(player0, player1, map_path, max_steps):
     return MicroRTSBotVecEnv(ai1s=[player0], ai2s=[player1], **common)
 
 
-def play(player0, player1, map_path="maps/16x16/basesWorkers16x16.xml", max_steps=2000, render=True,
+def play(player0, player1, map_path="maps/8x8/basesWorkers8x8.xml", max_steps=2000, render=True,
          step_speed=0.0, verbose=True, recorder=None):
     """Play one game between player0 and player1 and return the winner (0, 1, or None for a draw/timeout).
 
@@ -114,7 +114,7 @@ def evaluate_diversity(player0, player1, metrics=None, num_games=2, verbose=True
     """
     # Imported here because diversity.evaluator imports play() from this file
     from diversity import DiversityEvaluator, HeavyVsLight
-    from diversity.example_metrics import EarlyEconomyVsLateEconomy, RangedVsMelee, WorkersVsCombatants
+    from diversity.diversity_metrics import EarlyEconomyVsLateEconomy, RangedVsMelee, WorkersVsCombatants
     if metrics is None:
         metrics = [HeavyVsLight(), RangedVsMelee(), WorkersVsCombatants(), EarlyEconomyVsLateEconomy()]  # Default metrics; one score per metric, in this order
     evaluator = DiversityEvaluator(metrics, num_games=num_games, **evaluator_kwargs)
@@ -130,10 +130,10 @@ def evaluate_diversity(player0, player1, metrics=None, num_games=2, verbose=True
 if __name__ == '__main__':  # Only run when executed as a script, not when imported
     # Pick the two players here. Each can be a Python Agent subclass (e.g. RandomAgent(seed=0)) or a Java bot from
     # microrts_ai (e.g. microrts_ai.coacAI, microrts_ai.workerRushAI, microrts_ai.lightRushAI).
-    # play(microrts_ai.lightRushAI, microrts_ai.lightRushAI, step_speed=50)
+    play(microrts_ai.randomAI, microrts_ai.randomAI, step_speed=50)
 
     # Measure both players' diversity from games between them, and print each player's scores
-    evaluate_diversity(microrts_ai.lightRushAI, microrts_ai.lightRushAI, num_games=5, verbose=True)
+    # evaluate_diversity(microrts_ai.lightRushAI, microrts_ai.lightRushAI, num_games=5, verbose=True)
     if sys.platform == "darwin":  # On macOS, shutting down the JVM at exit can hang
         sys.stdout.flush()  # Make sure the printed result appears before the hard exit
         os._exit(0)  # Kill the process right away, skipping the JVM shutdown

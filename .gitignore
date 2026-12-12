@@ -2,4 +2,8 @@
 __pycache__/
 *.py[cod]
 .idea/
-runs/
+runs/recordings/
+/neuroevolution/recordings
+/neuroevolution/runs
+/presentation/slides
+/presentation/media
