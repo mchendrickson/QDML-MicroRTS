@@ -47,10 +47,12 @@ class Controller(ABC):
 
     def reset(self):
         """Called at the start of every game. Override to clear state kept between steps (e.g. an FSM's state)."""
+        pass
 
     @abstractmethod
     def decide(self, features):
         """Input: float array of shape (len(FEATURES),), in FEATURES order. Output: an Intent."""
+        pass
 
 
 class _GameView:
@@ -85,22 +87,29 @@ def closest(unit, others):
 
 
 class ControllerAgent(Agent):
-    """Plays a Controller. main.play() calls bind() with the game client before the game starts."""
-
+    """
+    Plays a Controller. Game._init_agents() calls bind() with the game client before the game starts.
+    """
+    
     def __init__(self, controller, horizon=2000):
         self.controller = controller  # Decides the Intent each step
         self.horizon = horizon  # Game length the "time" feature is measured against (usually the game's max_steps)
 
     def bind(self, client, utt, player):
-        """Attach to a new game: the Java game client, its unit type table, and which player this agent controls."""
+        """
+        Attach to a new game: the Java game client, its unit type table, and which player this agent controls.
+        """
         # Imported here because Java classes are only importable once the env has started the JVM
         from ai.abstraction import Build, WorkerRush
+        
         self.client = client  # Java game client, to read the current game state from
         self.player = player  # Which player this agent controls
         self.radius = client.maxAttackRadius // 2  # Attack square half-width (client stores the width, 7)
+        
         # Any concrete AbstractionLayerAI works as an order book: we only use its order methods and translateActions,
         # never its own getAction. A fresh one per game, because it remembers orders for the previous game's units
         self.orders = WorkerRush(utt)
+        
         self.build_order = Build  # Java class of a "build" order, to spot workers that are already building
         self.types = {name: utt.getUnitType(name) for name in ("Worker", "Barracks") + COMBAT_TYPES}
         self.controller.reset()
