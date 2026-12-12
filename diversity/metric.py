@@ -12,7 +12,7 @@ class Trajectory:
     Recorded from the Java game state, so it's available for Python agents and Java bots alike. Every array is
     from this player's point of view: in obs, owner plane 11 is this player's units and plane 12 the opponent's.
     """
-    obs: np.ndarray     # (T, 16, 16, 27) uint8 - observation before each step (layout described in agents.Agent.act)
+    obs: np.ndarray     # (T, 16, 16, 29) uint8 - observation before each step (layout described in agents.Agent.act)
     mask: np.ndarray    # (T, 256, 78) bool     - legal options before each step; a cell row with any True
                         #                         holds one of this player's units that could be given an action
     action: np.ndarray  # (T, 256, 7) int8      - the actions this player's units actually started each step, as the
