@@ -1,15 +1,16 @@
 """Train the PCGRL controller generator with PPO while it fills a MAP-Elites archive
-PPO follows CleanRL's single-file ppo.py (https://docs.cleanrl.dev/rl-algorithms/ppo/).
+PPO follows CleanRL's single-file ppo.py (https://docs.cleanrl.dev/rl-algorithms/ppo/), with invalid action masking.
 Run from the repository root:
 
-    .venv/bin/python -m pcgrl.train --config pcgrl/configs/default.yaml
+    .venv/bin/python -m pcgrl.ppo --config pcgrl/configs/ppo.yaml
     .venv/bin/tensorboard --logdir runs
+    .venv/bin/python -m pcgrl.ppo --config pcgrl/configs/ppo.yaml --logger wandb   # log to Weights & Biases
+    .venv/bin/python -m pcgrl.ppo --representation utility   # build utility systems instead of FSMs
 
-Writes TensorBoard logs, the settings (args.json), the generator (generator.pt), the archive (archive.pkl) and every
+Writes TensorBoard or wandb logs, the settings (args.json), the generator (generator.pt), the archive (archive.pkl) and every
 evaluated structure (evaluations.pkl) to runs/<run name>/.
 """
 import argparse
-import importlib
 import json
 import os
 import pickle
@@ -23,66 +24,67 @@ import torch.nn as nn
 import torch.optim as optim
 import yaml
 from gym_microrts import microrts_ai
-from torch.utils.tensorboard import SummaryWriter
 
-from pcgrl.archive import Archive
-from pcgrl.evaluate import DEFAULT_MAPS, EvaluatorPool
+from pcgrl.common import (ARCHIVE_HELP, REPRESENTATIONS, add_map_args, check_archive_args, load_representation, log_archive,
+                          make_archive, make_run_name, make_writer, optional_float, optional_int, resolve_map_args)
 from pcgrl.generator import Generator
 from pcgrl.pcgrl_env import ControllerGenVecEnv
-
-
-def optional_float(value):
-    """A float, or None for "none"/"null" (to turn an option off from the command line)."""
-    return None if value.lower() in ("none", "null") else float(value)
 
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     flag = argparse.BooleanOptionalAction
     parser.add_argument("--config", default=None,
-                        help="YAML file of settings (e.g. pcgrl/configs/default.yaml); flags given here override it")
+                        help="YAML file of settings (e.g. pcgrl/configs/ppo.yaml); flags given here override it")
     parser.add_argument("--exp-name", default="pcgrl", help="Name used in the run folder")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--torch-deterministic", action=flag, default=True)
     parser.add_argument("--cuda", action=flag, default=True, help="Use the GPU if one is available")
     parser.add_argument("--runs-dir", default="runs", help="Where run folders are written")
-    parser.add_argument("--representation", default="pcgrl.fsm:FSMRepresentation",
-                        help="Representation subclass to build controllers with, as module:Class")
+    parser.add_argument("--logger", choices=["tensorboard", "wandb"], default="tensorboard",
+                        help="Where metrics are logged")
+    parser.add_argument("--wandb-project", default="pcgrl", help="wandb project (with --logger wandb)")
+    parser.add_argument("--wandb-entity", default=None, help="wandb team or user (default: your default entity)")
+    parser.add_argument("--representation", default="fsm",
+                        help=f"Representation to build controllers with: {', '.join(REPRESENTATIONS)}, or a "
+                             "Representation subclass as module:Class")
 
     # Evaluation (EvaluateIndividual)
     parser.add_argument("--num-workers", type=int, default=None,
                         help="Processes playing games in parallel (default: one per CPU core; 0 = play in this "
                              "process)")
-    parser.add_argument("--maps", nargs="+", default=list(DEFAULT_MAPS),
-                        help="Maps every structure plays (default: basesWorkers8x8 and its variants B-J)")
+    add_map_args(parser)
     parser.add_argument("--opponents", nargs="+", default=["lightRushAI"],
                         help="microrts_ai bot names every structure plays against")
+    parser.add_argument("--maps-per-eval", type=optional_int, default=1,
+                        help="Maps drawn at random for each structure, where it plays every opponent (none = every "
+                             "map)")
     parser.add_argument("--reps", type=int, default=1, help="Games per (map, opponent)")
-    parser.add_argument("--max-steps", type=int, default=1000, help="Step limit per game")
-    parser.add_argument("--min-win-rate", type=optional_float, default=0.5,
+    parser.add_argument("--min-win-rate", type=optional_float, default=None,
                         help="Win rate a controller needs to enter the archive; above it, elites are compared by how "
-                             "central they are in their cell, not by strength (none = compare by win rate)")
+                             "central they are in their cell, not by strength (default none = compare by win rate)")
     parser.add_argument("--target-win-rate", type=optional_float, default=None,
                         help="Make fitness peak at this win rate instead of rewarding the highest win rate (needs "
                              "--min-win-rate none)")
 
     # MAP-Elites and the generator env
-    parser.add_argument("--bins", type=int, default=5,
+    parser.add_argument("--archive", choices=["pcgrl", "neuro"], default="neuro", help=ARCHIVE_HELP)
+    parser.add_argument("--bins", type=int, default=3,
                         help="Archive bins per descriptor; odd, so that bin centres include -1, 0 and 1")
     parser.add_argument("--random-init", type=int, default=20, help="Random structures to seed the archive with (R_M)")
     parser.add_argument("--max-edits", type=int, default=32, help="Edit actions allowed per episode")
 
     # Run length
-    parser.add_argument("--total-evaluations", type=int, default=None,
-                        help="Stop after this many structures have been evaluated, seeds included (replaces "
-                             "--total-timesteps). Use it to compare methods on the same budget of games")
+    parser.add_argument("--total-evaluations", type=optional_int, default=20000,
+                        help="Stop after this many structures have been evaluated, seeds included, so methods and "
+                             "seeds are compared on the same budget of games (none = stop after --total-timesteps)")
     parser.add_argument("--snapshots", type=int, default=10,
                         help="With --total-evaluations: save the archive this many times, evenly spaced over the "
                              "budget")
 
     # PPO (CleanRL defaults unless noted)
     parser.add_argument("--total-timesteps", type=int, default=50_000,
-                        help="Total edit steps, over all envs (ignored with --total-evaluations)")
+                        help="Total edit steps, over all envs (only with --total-evaluations none)")
     parser.add_argument("--learning-rate", type=float, default=2.5e-4)
     parser.add_argument("--num-envs", type=int, default=4, help="Genomes generated side by side")
     parser.add_argument("--num-steps", type=int, default=None,
@@ -114,34 +116,30 @@ def parse_args():
         parser.error("--target-win-rate only applies with --min-win-rate none")
     if args.min_win_rate is not None and not 0 < args.min_win_rate <= 1:
         parser.error("--min-win-rate must be in (0, 1]")
-    if args.bins < 3 or args.bins % 2 == 0:
-        parser.error("--bins must be odd and at least 3")
+    check_archive_args(parser, args)
+    resolve_map_args(args)
+    if args.maps_per_eval is not None and not 1 <= args.maps_per_eval <= len(args.maps):
+        parser.error(f"--maps-per-eval must be between 1 and the number of maps ({len(args.maps)}), or none")
     if args.num_workers is None:
         args.num_workers = os.cpu_count()
+    # generator names the representation in the run name and wandb tags
+    paths = {path: name for name, path in REPRESENTATIONS.items()}
+    if args.representation in REPRESENTATIONS:
+        args.generator = args.representation
+        args.representation = REPRESENTATIONS[args.generator]
+    elif ":" in args.representation:
+        args.generator = paths.get(args.representation, args.representation.rpartition(":")[2])
+    else:
+        parser.error(f"--representation must be one of {', '.join(REPRESENTATIONS)} or module:Class")
+    args.algorithm = "ppo"  # Names the trainer in the run name, args.json and wandb config and tags
     return args
-
-
-def load_representation(path):
-    """Create the Representation named by "module:Class"."""
-    module, _, name = path.partition(":")
-    return getattr(importlib.import_module(module), name)()
-
-
-def log_archive(writer, archive, global_step, evaluations):
-    """Log the archive against edit steps (archive/) and against evaluations (archive_by_evals/), the axis to compare
-    methods on."""
-    for name, value in (("coverage", archive.coverage), ("qd_score", archive.qd_score),
-                        ("max_fitness", archive.max_fitness)):
-        writer.add_scalar(f"archive/{name}", value, global_step)
-        writer.add_scalar(f"archive_by_evals/{name}", value, evaluations)
-    writer.add_scalar("archive/evaluations", evaluations, global_step)
 
 
 def main():
     args = parse_args()
-    run_name = f"{args.exp_name}__{args.seed}__{int(time.time())}"
+    run_name = make_run_name(args)
     run_dir = os.path.join(args.runs_dir, run_name)
-    writer = SummaryWriter(run_dir)
+    writer = make_writer(args, run_name, run_dir)
     writer.add_text("hyperparameters",
                     "|param|value|\n|-|-|\n%s" % "\n".join(f"|{k}|{v}|" for k, v in vars(args).items()))
     with open(os.path.join(run_dir, "args.json"), "w") as f:  # Every setting the run used
@@ -155,9 +153,9 @@ def main():
 
     representation = load_representation(args.representation)
     evaluator_kwargs = dict(opponents=[getattr(microrts_ai, name) for name in args.opponents], map_paths=args.maps,
-                            reps=args.reps, max_steps=args.max_steps, target_win_rate=args.target_win_rate)
-    evaluator = EvaluatorPool(representation, evaluator_kwargs, num_workers=args.num_workers)
-    archive = Archive(evaluator.num_metrics, bins_per_dim=args.bins, min_win_rate=args.min_win_rate)
+                            reps=args.reps, max_steps=args.max_steps, target_win_rate=args.target_win_rate,
+                            maps_per_eval=args.maps_per_eval, seed=args.seed)
+    evaluator, archive = make_archive(args, representation, evaluator_kwargs)
     archive_path = os.path.join(run_dir, "archive.pkl")
 
     def save_evaluations():

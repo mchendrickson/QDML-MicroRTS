@@ -132,3 +132,30 @@ class Archive:
     def load(path):
         with open(path, "rb") as f:
             return pickle.load(f)
+
+
+class NeuroArchive(Archive):
+    """The GridNet-NeuroEvolution-Map-Elites branch's grid (neuroevolution/train.py's make_feature_grid): [low, high]
+    split into bins_per_dim equal bins on each descriptor. Each bin holds its lower edge, and the top bin also holds
+    high. Elites are compared by the evaluator's fitness."""
+
+    def __init__(self, num_dims, bins_per_dim=3, low=-1.0, high=1.0):
+        if bins_per_dim < 1:
+            raise ValueError(f"bins_per_dim must be at least 1, got {bins_per_dim}")
+        self.num_dims = num_dims
+        self.bins_per_dim = bins_per_dim
+        self.low, self.high = low, high
+        self.min_win_rate = None
+        self.elites = {}
+
+    @property
+    def bin_width(self):
+        return (self.high - self.low) / self.bins_per_dim
+
+    def cell(self, descriptors):
+        edges = np.linspace(self.low, self.high, self.bins_per_dim + 1)
+        bins = np.searchsorted(edges, np.asarray(descriptors, dtype=np.float64), side="right") - 1
+        return tuple(int(b) for b in np.clip(bins, 0, self.bins_per_dim - 1))
+
+    def cell_center(self, cell):
+        return self.low + (np.asarray(cell) + 0.5) * self.bin_width

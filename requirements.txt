@@ -1,10 +1,18 @@
 # Requires Python 3.9 (gym-microrts needs <3.10) and Java 8+ on PATH.
-# gym 0.21's setup.py needs old build tools; install these first:
-#   pip install "pip<24.1" "setuptools==65.5.0" "wheel==0.38.4"
+# Install in two steps:
+#   1. gym 0.21's setup.py needs old build tools:
+#        pip install "pip<24.1" "setuptools==65.5.0" "wheel==0.38.4"
+#   2. pip install -r requirements.txt
 gym-microrts==0.6.0
 gym==0.21.0
 JPype1==1.7.1
-numpy<2
+# torch.utils.tensorboard needs numpy.typing (numpy>=1.20)
+numpy~=1.23.5
 pillow
-torch
+qdpy==0.1.2.2
+
+matplotlib~=3.5.3
 tensorboard
+wandb
+torch
+pyyaml
