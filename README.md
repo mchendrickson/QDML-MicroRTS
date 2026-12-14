@@ -9,8 +9,7 @@ Procedural content generation via machine learning (PCGML) experiments in
 ## Overview
 
 This project investigates how to generate novel, behaviorally diverse game-playing agents. The
-target is agents that win roughly 50% of their games against a set of baseline agents. Such agents
-are competitive without dominating.
+target is agents that have a wide spectrum of winrates across diversity dimensions.
 
 We compare four agent-generation approaches:
 
@@ -65,11 +64,6 @@ and behaviorally novel compared to the rest of the population.
 - Evaluate: `neuroevolution_dns.watch_best` plays saved policies in a game window, and
   `neuroevolution_dns.archive_analysis` analyzes a run's saved generations
 
-## Notes
-
-- Call `envs.get_action_mask()` before every `envs.step()`; `step()` depends on state it sets.
-- `envs.render(mode="rgb_array")` returns a 640x640 RGB frame instead of opening a window.
-
 ## Disclaimer
 
-AI tools were used to assist with some boilerplate functionality, syntax, and testing in this project.
+AI tools assisted with both programming and documentation for this codebase.
