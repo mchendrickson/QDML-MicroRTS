@@ -54,3 +54,14 @@ mask) playing against the CoacAI bot on a 16x16 map.
 ## Disclaimer
 
 AI tools were used to assist with some boilerplate functionality, syntax, and testing in this project.
+
+
+This repository explores different ways to generate a diverse set of game-playing controllers that play at a similar level of strength. Each approach lives on its own branch:
+
+rl-pipeline: Combines a PCGRL-style method with MAP-Elites. The generation process is treated as a reinforcement learning problem, and MAP-Elites keeps an archive of high-performing solutions spread across a grid of behavioral descriptors.
+
+brain-cell-evolution: Uses neuroevolution with Dominated Novelty Search. Network weights are evolved directly, and selection rewards individuals that are both competitive and behaviorally novel compared to the rest of the population.
+
+GridNet-NeuroEvolution-Map-Elites: Uses neuroevolution with MAP-Elites on a GridNet-style policy architecture. Evolved networks are placed into a MAP-Elites archive so that the final set covers many distinct playstyles.
+
+main is the default branch. QD and NeuroEvolution-MAP-Elites hold earlier or supporting quality-diversity experiments.
