@@ -1,4 +1,4 @@
-# Requires Python 3.8 (gym-microrts needs <3.10) and Java 8+ on PATH.
+# Requires Python 3.8 (gym-microrts needs <3.10) and Java 8+ (set JAVA_HOME).
 # Install in two steps:
 #   1. gym 0.21's setup.py needs old build tools:
 #        pip install "pip<24.1" "setuptools==65.5.0" "wheel==0.38.4"
@@ -13,6 +13,7 @@ qdpy==0.1.2.2
 # evotorch 0.6 doesn't import on Python 3.8; 0.5.1 is the last that does
 evotorch==0.5.1
 ray~=1.1.0  # evotorch imports ray; newer versions want a newer numpy
+protobuf~=3.20.0  # ray 1.1 fails to import with protobuf 4+
 torch
 tensorboard
 pyyaml
