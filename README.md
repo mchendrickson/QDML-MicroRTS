@@ -55,7 +55,7 @@ mask) playing against the CoacAI bot on a 16x16 map.
 
 AI tools were used to assist with some boilerplate functionality, syntax, and testing in this project.
 
-
+## Methods by Branch
 This repository explores different ways to generate a diverse set of game-playing controllers that play at a similar level of strength. Each approach lives on its own branch:
 
 rl-pipeline: Combines a PCGRL-style method with MAP-Elites. The generation process is treated as a reinforcement learning problem, and MAP-Elites keeps an archive of high-performing solutions spread across a grid of behavioral descriptors.
